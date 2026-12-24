@@ -7,7 +7,7 @@ behind you wait in line and keep quiet, instead of honking and trying to get rou
 
 ## Install
 1. You need [ViceHook](https://github.com/0x000NULL/vicehook) 0.12.0 or newer.
-2. Copy `WaitYourTurn.asi` into your mods folder, beside `ViceHook.dll`.
+2. Download [`WaitYourTurn.asi`](https://github.com/dydrmr/WaitYourTurn/raw/main/WaitYourTurn.asi) and copy it into your mods folder, beside `ViceHook.dll`.
 3. Start the game, or press Insert to reload plugins while it runs.
 
 To remove it, delete the file. In game, you can turn it off under ViceMenu > Plugins > Wait Your Turn.
