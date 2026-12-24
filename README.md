@@ -3,6 +3,11 @@
 A small ViceHook plugin for GTA VI (build 1.0.2.1). When you stop at a red light or behind another car, the drivers
 behind you wait in line and keep quiet, instead of honking and trying to get round you.
 
+> [!IMPORTANT]
+> **Cars still trying to pass you at a red light?** Sometimes a traffic light in the game looks red but is actually green
+> as far as the game is concerned. The other drivers think it's green too, so they may honk and try to get round you. This
+> appears to be a bug in the game itself, not in this mod.
+
 > **Disclaimer:** This mod was created with [Claude Code](https://claude.com/claude-code), Anthropic's AI coding tool.
 
 ## Install
