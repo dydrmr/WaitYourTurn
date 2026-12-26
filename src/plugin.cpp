@@ -4,6 +4,7 @@
 #include <string>
 
 #include "config.h"
+#include "core/cost.h"
 #include "core/scene.h"
 #include "main.h"
 #include "overlay.h"
@@ -15,6 +16,18 @@ HMODULE g_module;
 Config g_config;
 bool g_greenKeyPressed;  // set by onKey, on the script thread too
 int g_menuPage, g_greenItem = -1;
+
+// A clock fine enough to time a part of a frame.
+double clockMs() {
+    static const double perMs = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return static_cast<double>(f.QuadPart) / 1000;
+    }();
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return static_cast<double>(now.QuadPart) / perMs;
+}
 
 void log(const std::string& text) { logLine(("WaitYourTurn: " + text).c_str()); }
 
@@ -95,24 +108,34 @@ void toggleIgnoreGreen() {
     setMenuItem(g_greenItem, g_config.ignoreGreen);
 }
 
-// Two lines at the top of the screen: what the mod does, and what it makes of the light and the car in front.
-void drawStatus(const scene::Findings& f, scene::Light light, bool asRed, size_t cars, bool marked, size_t quiet) {
-    char text[192];
-    std::snprintf(text, sizeof(text), "Wait Your Turn: %s, %zu cars near, %s, %zu quiet%s", f.stopped ? "stopped" : "moving",
-                  cars, marked ? "others must stop for you" : "others may pass", quiet,
-                  g_config.ignoreGreen ? " | IGNORING GREEN LIGHTS" : "");
-    drawText(text, 0.5f, 0.02f, 0.018f, 0xFFFFFFFF, 1);
-    if (!f.stopped) return;
-    char ahead[32] = "no car ahead";
-    if (f.carAhead) std::snprintf(ahead, sizeof(ahead), "car ahead %.1f m", f.carAheadDistance);
-    std::snprintf(text, sizeof(text), "light %s%s, drivers at red %d+%d, %s: %s", scene::nameOf(light),
-                  asRed ? " (treated as red)" : "", f.ownLaneAtRed, f.nextLanesAtRed, ahead,
-                  f.red && !f.carAhead ? "FIRST AT RED"
-                  : f.red              ? "IN LINE AT RED"
-                  : f.carAhead         ? "BLOCKED"
-                  : f.heldUp           ? "AT AMBER"
-                                       : "clear");
-    drawText(text, 0.5f, 0.045f, 0.018f, 0xFFFFFFFF, 1);
+// For the test in the game: what is known at a crossing, each time that changes and at most once a second.
+void logCrossing(const scene::Findings& f, scene::Light light, const std::string& crossing, bool present, uint32_t now) {
+    static uint32_t last = 0;
+    static std::string before;
+    if (!f.stopped || !present || now - last < 1000) return;
+    char text[96];
+    std::snprintf(text, sizeof(text), "; light %s, drivers at red %d+%d, %s%s", scene::nameOf(light), f.ownLaneAtRed,
+                  f.nextLanesAtRed, f.carAhead ? "car ahead, " : "", f.atCrossing ? "CROSSING CLOSED" : "not held by it");
+    const std::string line = crossing + text;
+    if (line == before) return;
+    log(line);
+    before = line;
+    last = now;
+}
+
+// The same for stop signs: where a mark is, and also where the player stands at a junction without lights and has none.
+void logStopSign(const scene::Findings& f, const game::StopSign& sign, const world::Pose& player, bool junction, uint32_t now) {
+    static uint32_t last = 0;
+    static std::string before;
+    if (!f.stopped || now - last < 1000 || (!junction && !sign.seen().marked)) return;
+    char text[112];
+    std::snprintf(text, sizeof(text), "; you at %.1f %.1f facing %.2f %.2f, %s%s", player.x, player.y, player.forwardX,
+                  player.forwardY, f.carAhead ? "car ahead, " : "", f.atStopSign ? "AT STOP SIGN" : "not held by it");
+    const std::string line = sign.describe() + text;
+    if (line == before) return;
+    log(line);
+    before = line;
+    last = now;
 }
 
 // What to undo before ViceHook unloads the plugin (Insert).
@@ -153,13 +176,28 @@ void scriptMain() {
     scene::Scene surroundings(g_config.scene);
     game::Traffic traffic;
     game::Junction junction;
+    game::Crossing crossing;
+    game::StopSign stopSign;
+    game::StopMarks stopMarks;
+    constexpr float kShowMarksBelow = 4.47f;  // 10 mph, in m/s
     game::Horns horns;
     game::StopForMe stopForMe;
     g_horns = &horns;
     g_stopForMe = &stopForMe;
     registerUnload();
+    cost::Meter meter;
+    bool metering = false;
+    double frameAt = 0, modMs = 0, debugMs = 0;  // the frame before: when it began and what it took
     for (;;) {
         WAIT(0);
+        if (!g_config.debug)
+            metering = false;
+        else if (metering)
+            meter.add(frameAt, modMs, debugMs);
+        else
+            meter = {};
+        frameAt = clockMs();
+        debugMs = 0;
         if (g_greenKeyPressed && g_config.debug) toggleIgnoreGreen();  // a testing aid: the key does nothing without debug
         g_greenKeyPressed = false;
         const uint32_t now = game::timeMs();
@@ -167,12 +205,29 @@ void scriptMain() {
         const bool slow = player.driving && player.pose.speed < g_config.scene.goSpeed;
         const bool debug = g_config.debug && player.driving;
 
+        // Until the player is slow, only the debug view asks for the light and the crossing, so the time goes to it.
+        const double lookAt = clockMs();
         scene::Light light = scene::Light::Unknown;
         if ((slow || debug) && canReadLight && g_config.readLight)  // debug mode shows it while driving up to it too
             light = junction.read(player, now);
         else
             junction.clear();
         const scene::Light treated = g_config.debug && g_config.ignoreGreen ? scene::ignoringGreen(light) : light;
+
+        bool closed = false;
+        if (slow || debug)
+            closed = crossing.read(player, slow, now);
+        else
+            crossing.clear();
+        // Where the player's side has a traffic light, that is what counts.
+        bool sign = false;
+        if ((slow || debug) && light == scene::Light::Unknown)
+            sign = stopSign.read(player, junction, canReadLight && g_config.readLight, now);
+        else
+            stopSign.clear();
+        const double extrasAt = clockMs();
+        if (debug) crossing.readExtras(player, now);
+        debugMs = clockMs() - (slow ? extrasAt : lookAt);
 
         // The cars also matter while the player drives off and those behind are still quiet.
         // The drivers at a red light are asked too unless the light says red already: a turn arrow isn't in the reading.
@@ -182,18 +237,51 @@ void scriptMain() {
         if (!look) traffic.clear();
         const std::vector<world::Car>& cars = look ? traffic.read(player, carRange, askAtRed, now) : none;
 
-        const scene::Findings& findings = surroundings.update(player, cars, treated, now);
+        const scene::Findings& findings = surroundings.update(player, cars, treated, now, closed, sign);
         static const std::vector<world::Id> nobody;
         const bool mute = canMute && g_config.noHonking;
         if (canMark) stopForMe.set(findings.noPassing, now);
         horns.apply(mute ? surroundings.quiet() : nobody, now);
 
+        const double drawAt = clockMs();
+        modMs = drawAt - frameAt - debugMs;
+        metering = g_config.debug;
         if (!debug) continue;
         const guides::Ground ground = game::groundUnder(player);
         overlay::draw(ground, g_config.scene, findings, light, junction, treated != light);
+        overlay::drawCrossing(crossing, findings.atCrossing);
+        if (player.pose.speed < kShowMarksBelow) {
+            stopMarks.read(player, canReadLight && g_config.readLight, now);
+            overlay::drawStopMarks(stopMarks.marks(), stopSign);
+            const std::string news = stopMarks.news();
+            if (!news.empty()) log(news);
+        } else {
+            overlay::drawStopSign(stopSign);
+        }
         if (mute && findings.noHonking) overlay::drawQuiet(ground, g_config.scene, cars, horns);
         if (stopForMe.marked()) overlay::drawMarked(player.pose);
-        drawStatus(findings, light, treated != light, cars.size(), stopForMe.marked(), horns.count());
+
+        panel::State state;
+        state.findings = findings;
+        state.light = light;
+        state.asRed = treated != light;
+        state.junction = junction.entrance() >= 0;
+        state.hasLights = junction.phases() > 0;
+        state.secondsLeft = junction.secondsLeft();
+        state.cars = cars.size();
+        state.wholeList = look && traffic.wholeList();
+        state.quiet = horns.count();
+        state.noPassing = stopForMe.marked();
+        state.ignoringGreen = g_config.ignoreGreen;
+        state.crossing = crossing.seen();
+        state.stopSign = stopSign.seen();
+        state.cost = meter.cost();
+        overlay::drawPanel(panel::rows(state));
+        const std::string known = crossing.describe();
+        logCrossing(findings, light, known, closed || state.crossing.heldByGame || state.crossing.train >= 0 || state.crossing.roadMark >= 0, now);
+        guides::Point entrance;
+        logStopSign(findings, stopSign, player.pose, light == scene::Light::Unknown && junction.position(&entrance), now);
+        debugMs += clockMs() - drawAt;
     }
 }
 

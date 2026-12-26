@@ -13,7 +13,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")  # no VC
 set(VICEHOOK_SDK "${CMAKE_SOURCE_DIR}/SDK" CACHE PATH "ViceHook SDK folder (inc/ and lib/)")
 
 add_library(WaitYourTurn SHARED
-  src/plugin.cpp src/config.cpp src/core/scene.cpp src/core/guides.cpp src/overlay.cpp src/vicehook/game.cpp)
+  src/plugin.cpp src/config.cpp src/core/scene.cpp src/core/guides.cpp src/core/panel.cpp src/overlay.cpp src/vicehook/game.cpp)
 set_target_properties(WaitYourTurn PROPERTIES SUFFIX ".asi")
 target_include_directories(WaitYourTurn PRIVATE "${VICEHOOK_SDK}/inc")
 target_link_libraries(WaitYourTurn PRIVATE "${VICEHOOK_SDK}/lib/ViceHook.lib")

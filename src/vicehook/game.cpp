@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
+#include <utility>
 
 #include "natives.h"
 
@@ -11,7 +13,11 @@ namespace game {
 namespace {
 
 constexpr uint32_t kRefreshMs = 333;
+constexpr uint32_t kSpreadMs = 250;   // a list's cars are looked at over this long
 constexpr uint32_t kLocateMs = 100;
+constexpr int kMostCalls = 80;        // to the game in one frame for looking at cars, about eight near ones
+constexpr float kNearSlack = 5.0f;    // the search by radius counts the height too, the checks after it don't
+constexpr size_t kHornsAFrame = 3;
 constexpr uint64_t kMaxNearby = 512;
 constexpr uint32_t kLightMs = 200;
 constexpr float kLookAhead = 8.0f;  // from the middle of the player's car towards the stop line
@@ -38,6 +44,35 @@ constexpr int kInfoLight = 0x30 / 4;    // 0 green, 1 amber, 2 red, 3 none
 constexpr int kInfoSeconds = 0x34 / 4;  // until it changes
 constexpr float kSameDirection = 0.6f;
 
+// The crossing. The gate models' names are in Kerosene's list of objects, and a model's key is the low half of the
+// MurmurHash3 x64_128 of its name. The node search is from the notes of rage.tools and VISE.
+constexpr uint64_t kGateModels[] = {0xF4E2F709C3C8A837ull, 0x542481A9CAEF9406ull, 0xBDD70A07B5CBEAAFull};  // prop_am_barrier_train_01a, b, c
+constexpr uint64_t kClosestObject = 0xB6C9BC961EBC05DDull;   // (coords, radius, model key, bool, bool, bool) -> object
+constexpr uint64_t kFindNode = 0x079672557DDCDDD8ull;        // (struct*) -> node id
+constexpr uint64_t kNodeValid = 0x0B0F4C34A7D65FD5ull;       // (id) -> bool
+constexpr uint64_t kNodePosition = 0xDB211E0471728D00ull;    // (id, 16-byte aligned coords*)
+constexpr uint64_t kModelOf = 0x6DEF2C9A2589560Cull;         // (entity) -> model key
+constexpr uint64_t kIsTrain = 0x3E120E8B03F73707ull;         // (model key) -> bool
+constexpr uint64_t kRay = 0x5CE1AA79C886F927ull;             // (from, to, flags, ignored entity, options) -> handle
+constexpr uint64_t kRayResult = 0xAEF704E212175383ull;       // (handle, hit*, end*, normal*, entity*, bool) -> 2 when done
+constexpr int kNodeWater = 3, kNodeJunction = 4, kNodeStop = 29, kNodeRailwayCrossing = 34;  // bits of the game's ePathNodeFlags
+constexpr uint32_t kCrossingMs = 500, kRayMs = 200, kTrainMs = 500;
+constexpr float kTrainClose = 60.0f, kTrainAround = 150.0f, kTrainHeight = 10.0f;
+constexpr float kCrossingAhead = 25.0f, kCrossingSide = 12.0f, kCrossingHeight = 4.0f;
+// The stop sign. In the road data that is public (github.com/moooohung/pqpnavi, 246 marked nodes) the mark is 2 to 23 m
+// before the middle of the junction, mostly 5 to 14 m. The node is in the middle of the road, not of the lane:
+// in the outer one of two lanes, a player was 6.7 m to the side of it.
+constexpr uint32_t kStopSignMs = 500;
+constexpr float kSignAhead = 14.0f, kSignBehind = 8.0f, kSignSide = 8.5f;  // from the middle of the player's car
+constexpr float kMarkRange = 50.0f, kMarkGrid = 8.0f, kMarkReach = 8.0f;  // finds all 246 marks of that data
+constexpr int kMarksAFrame = 4;
+constexpr uint32_t kMarkAgainMs = 20000, kDirectionAgainMs = 2000;  // the road or a junction may not have been loaded
+constexpr float kJunctionsAround = 12.0f;
+constexpr float kSignToEntrance = 15.0f, kSignAtEntrance = 6.0f, kSignToJunction = 24.0f, kJunctionSide = 10.0f, kPastSign = 1.0f;
+constexpr float kRayLength = 16.0f;  // from the middle of the player's car
+constexpr int kRays = 8;
+constexpr float kLowestRay = 0.0f, kRayStep = 0.15f;  // above the middle of the car, so about 0.45 to 1.5 m above the road
+
 float floatAt(const uint32_t* words, int index) {
     float value;
     std::memcpy(&value, words + index, sizeof(value));
@@ -52,8 +87,7 @@ Entity entityOf(const world::Id& id) {
 }
 world::Id idOf(const Entity& e) { return {e.a, e.b}; }
 
-world::Pose poseOf(Entity e) {
-    const Vector3 at = ENTITY::GET_ENTITY_COORDS(e, FALSE);
+world::Pose poseOf(Entity e, const Vector3& at) {
     const Vector3 forward = ENTITY::GET_ENTITY_FORWARD_VECTOR(e);
     world::Pose pose;
     pose.x = at.x;
@@ -67,6 +101,7 @@ world::Pose poseOf(Entity e) {
     pose.speed = ENTITY::GET_ENTITY_SPEED(e);
     return pose;
 }
+world::Pose poseOf(Entity e) { return poseOf(e, ENTITY::GET_ENTITY_COORDS(e, FALSE)); }
 
 // Whether [address, address + size) can be read without a crash.
 bool readable(uint64_t address, uint64_t size) {
@@ -111,6 +146,33 @@ void worldVehicles(std::vector<Entity>& out) {
     const int count = std::min(list(1, all, kMost), kMost);
     for (int i = 0; i < count; ++i)
         if (all[i].valid()) out.push_back(all[i]);
+}
+
+// The same list, but only what is within `radius`, nearest first. FALSE when it can't be had: it came with ViceHook 0.32.0.
+bool worldVehiclesNear(const world::Pose& middle, float radius, std::vector<Entity>& out) {
+    using WorldGetNear = int (*)(int kind, const Vector3* pos, float radius, Entity* out, int cap);
+    static const auto list = reinterpret_cast<WorldGetNear>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), "worldGetNear")));
+    if (!list) return false;
+    Vector3 at;
+    at.x = middle.x;
+    at.y = middle.y;
+    at.z = middle.z;
+    constexpr int kMost = 512;
+    static Entity near_[kMost];  // near is a Windows macro
+    const int count = std::min(list(1, &at, radius, near_, kMost), kMost);
+    if (count < 0) return false;
+    for (int i = 0; i < count; ++i)
+        if (near_[i].valid()) out.push_back(near_[i]);
+    return true;
+}
+
+// Both lists of vehicles, at least as far as `radius`. FALSE when it had to be the whole of ViceHook's. Some are in it twice.
+bool vehiclesNear(Ped me, const world::Pose& middle, float radius, std::vector<Entity>& out) {
+    const bool byRadius = worldVehiclesNear(middle, radius + kNearSlack, out);
+    nearbyVehicles(me, out);
+    if (!byRadius) worldVehicles(out);
+    return byRadius;
 }
 
 // An ordinary driver. Police with the siren on, mission cars and anyone fleeing or after the player go where they like.
@@ -179,64 +241,89 @@ bool toScreen(const guides::Point& at, float* x, float* y) {
 }
 
 void Traffic::clear() {
-    known_.clear();
     cars_.clear();
+    locatedAt_.clear();
+    waiting_.clear();
+    next_ = 0;
     fresh_ = false;
 }
 
-void Traffic::refresh(const world::Pose& player, float range, bool askAtRed) {
+void Traffic::forget(size_t index) {
+    cars_.erase(cars_.begin() + index);
+    locatedAt_.erase(locatedAt_.begin() + index);
+}
+
+// Which cars to look at next. Those known already come along: once seen, a car stays in while it is in range.
+void Traffic::list(const world::Pose& player, float range) {
     const Ped me = PLAYER::PLAYER_PED_ID();
-    const Vehicle mine = PED::GET_VEHICLE_PED_IS_USING(me, FALSE);
+    const world::Id mine = idOf(PED::GET_VEHICLE_PED_IS_USING(me, FALSE));
     std::vector<Entity> found;
-    nearbyVehicles(me, found);
-    worldVehicles(found);
-    for (const Known& k : known_) found.push_back(entityOf(k.id));  // once seen, a car stays in while it is in range
+    wholeList_ = !vehiclesNear(me, player, range, found);
+    for (const world::Car& car : cars_) found.push_back(entityOf(car.id));
 
-    // The lists overlap: each car is looked at once.
-    const auto before = [](const Entity& x, const Entity& y) { return x.a != y.a ? x.a < y.a : x.b < y.b; };
-    std::sort(found.begin(), found.end(), before);
-    found.erase(std::unique(found.begin(), found.end()), found.end());
-
-    known_.clear();
-    askAtRed = askAtRed && nativeExists(kStoppedAtLights);
+    waiting_.clear();
+    next_ = 0;
     for (const Entity& e : found) {
-        if (e == mine || !ENTITY::DOES_ENTITY_EXIST(e)) continue;
-        const Vector3 at = ENTITY::GET_ENTITY_COORDS(e, FALSE);
-        const float distance = std::hypot(at.x - player.x, at.y - player.y);
-        if (distance > range) continue;
-        const bool traffic = isTraffic(e, me);
-        const bool atRed = askAtRed && traffic && distance <= scene::kWitnessRange &&
-                           VEHICLE::IS_VEHICLE_STOPPED_AT_TRAFFIC_LIGHTS(e);
-        known_.push_back({idOf(e), traffic, atRed});
+        const world::Id id = idOf(e);
+        if (!(id == mine) && std::find(waiting_.begin(), waiting_.end(), id) == waiting_.end()) waiting_.push_back(id);
     }
 }
 
-void Traffic::locate() {
-    cars_.clear();
-    for (const Known& k : known_) {
-        const Entity e = entityOf(k.id);
-        if (ENTITY::DOES_ENTITY_EXIST(e)) cars_.push_back({k.id, poseOf(e), k.traffic, k.atRedLight});
+// All there is to know about one car. Gives about how many calls to the game it took.
+int Traffic::check(const world::Id& id, const world::Pose& player, float range, bool askAtRed, uint32_t nowMs) {
+    const Entity e = entityOf(id);
+    const size_t index = std::find_if(cars_.begin(), cars_.end(), [&](const world::Car& c) { return c.id == id; }) - cars_.begin();
+    const bool exists = ENTITY::DOES_ENTITY_EXIST(e);
+    const Vector3 at = exists ? ENTITY::GET_ENTITY_COORDS(e, FALSE) : Vector3{};
+    const float distance = std::hypot(at.x - player.x, at.y - player.y);
+    if (!exists || distance > range) {
+        if (index < cars_.size()) forget(index);
+        return 2;
     }
+    world::Car car{id, poseOf(e, at), isTraffic(e, PLAYER::PLAYER_PED_ID()), false};
+    car.atRedLight = askAtRed && car.traffic && distance <= scene::kWitnessRange && nativeExists(kStoppedAtLights) &&
+                     VEHICLE::IS_VEHICLE_STOPPED_AT_TRAFFIC_LIGHTS(e);
+    if (index == cars_.size()) {
+        cars_.push_back(car);
+        locatedAt_.push_back(nowMs);
+    } else {
+        cars_[index] = car;
+        locatedAt_[index] = nowMs;
+    }
+    return 11;
 }
 
 const std::vector<world::Car>& Traffic::read(const world::Player& player, float range, bool askAtRed, uint32_t nowMs) {
-    const bool refreshNow = !fresh_ || nowMs - refreshedAt_ >= kRefreshMs;
-    if (refreshNow) {
-        refresh(player.pose, range, askAtRed);
-        fresh_ = true;
-        refreshedAt_ = nowMs;
-    }
-    if (refreshNow || nowMs - locatedAt_ >= kLocateMs) {
-        locate();
-        locatedAt_ = nowMs;
-    } else {
-        const float seconds = static_cast<float>(nowMs - movedAt_) / 1000;
-        for (world::Car& car : cars_) {
-            car.pose.x += car.pose.forwardX * car.pose.speed * seconds;
-            car.pose.y += car.pose.forwardY * car.pose.speed * seconds;
-        }
-    }
+    const float seconds = static_cast<float>(nowMs - movedAt_) / 1000;
     movedAt_ = nowMs;
+    for (world::Car& car : cars_) {
+        car.pose.x += car.pose.forwardX * car.pose.speed * seconds;
+        car.pose.y += car.pose.forwardY * car.pose.speed * seconds;
+    }
+
+    if (!fresh_ || (next_ == waiting_.size() && nowMs - listedAt_ >= kRefreshMs)) {
+        hurry_ = !fresh_;
+        list(player.pose, range);
+        fresh_ = true;
+        listedAt_ = nowMs;
+    }
+    // Evenly over the time until the next list, but the first one as fast as the most calls in a frame allow.
+    const size_t due = hurry_ ? waiting_.size()
+                              : std::min(waiting_.size(), waiting_.size() * (nowMs - listedAt_) / kSpreadMs + 1);
+    for (int calls = 0; next_ < due && calls < kMostCalls; ++next_)
+        calls += check(waiting_[next_], player.pose, range, askAtRed, nowMs);
+
+    // Each car has its own time to be read again, so they don't all come up in the same frame.
+    for (size_t i = cars_.size(); i-- > 0;) {
+        if (nowMs - locatedAt_[i] < kLocateMs) continue;
+        const Entity e = entityOf(cars_[i].id);
+        if (!ENTITY::DOES_ENTITY_EXIST(e)) {
+            forget(i);
+            continue;
+        }
+        cars_[i].pose = poseOf(e);
+        locatedAt_[i] = nowMs;
+    }
     return cars_;
 }
 
@@ -253,7 +340,7 @@ std::string Junction::missingNatives() {
 
 void Junction::clear() {
     fresh_ = false;
-    ours_ = false;
+    ours_ = oncoming_ = false;
     entrance_ = state_ = -1;
     phases_ = 0;
     std::memset(info_, 0, sizeof(info_));
@@ -276,7 +363,9 @@ bool Junction::lookUp(const world::Pose& player, float ahead) {
     std::memcpy(info_, info, sizeof(info_));
     state_ = static_cast<int>(info[kInfoLight]);
     const float heading = floatAt(info_, kInfoHeading) * 3.14159265f / 180;
-    ours_ = -std::sin(heading) * player.forwardX + std::cos(heading) * player.forwardY > kSameDirection;
+    const float sameWay = -std::sin(heading) * player.forwardX + std::cos(heading) * player.forwardY;
+    ours_ = sameWay > kSameDirection;
+    oncoming_ = sameWay < -kSameDirection;
     return ours_;
 }
 
@@ -302,9 +391,436 @@ bool Junction::position(guides::Point* out) const {
     return true;
 }
 
+bool Junction::oncoming(guides::Point* out) const {
+    if (oncoming_) *out = {floatAt(info_, 0), floatAt(info_, 1), floatAt(info_, 2)};
+    return oncoming_;
+}
+
 float Junction::secondsLeft() const {
     const float left = floatAt(info_, kInfoSeconds);
     return ours_ && state_ >= 0 && state_ <= 2 && left >= 0 && left < 300 ? left : -1.0f;
+}
+
+void Crossing::clear() {
+    const int layout = layout_;
+    std::vector<Seen> vehicles = std::move(vehicles_);  // so that not all are asked again at each stop
+    *this = {};
+    layout_ = layout;
+    vehicles_ = std::move(vehicles);
+}
+
+namespace {
+
+Vector3 vectorOf(float x, float y, float z) {
+    Vector3 v;
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    return v;
+}
+
+// The nearest road node within the radius that has the flag (any node when it is negative), or -1. Two readings of the
+// struct exist: the wanted flags from byte 0x14 on, or from 0x18 on.
+int nodeWith(const Vector3& at, float radius, int flag, int layout) {
+    alignas(16) unsigned char wishes[128] = {};
+    const float head[5] = {at.x, at.y, at.z, 0, radius};
+    std::memcpy(wishes, head, sizeof(head));
+    if (flag >= 0) {
+        const uint64_t bits = 1ull << flag;
+        std::memcpy(wishes + layout, &bits, sizeof(bits));
+    }
+    const int id = vh::invoke<int>(kFindNode, reinterpret_cast<Any>(wishes));
+    return id != -1 && (id & 0xFFFF) != 0xFFFF && vh::invoke<bool>(kNodeValid, id) ? id : -1;
+}
+
+guides::Point nodeAt(int id) {
+    alignas(16) float at[4] = {};
+    vh::invoke<void>(kNodePosition, id, reinterpret_cast<Any>(at));
+    return {at[0], at[1], at[2]};
+}
+
+float flatDistance(const guides::Point& a, const guides::Point& b) { return std::hypot(a.x - b.x, a.y - b.y); }
+
+// The entrance to a junction nearest to a place, and the way cars drive in there as a unit vector. FALSE without one.
+// The game gives the entrances of one junction only, the one whose middle is nearest. Halfway between two junctions the
+// nearest entrance can be the other one's, so those around are asked too.
+bool entranceNear(const guides::Point& at, guides::Point* entrance, float* dirX, float* dirY) {
+    for (const uint64_t native : {kJunctionIdAt, kJunctionEntranceAt, kJunctionEntranceInfo})
+        if (!nativeExists(native)) return false;
+    constexpr float kAround[][2] = {{0, 0}, {1, 0}, {0, 1}, {-1, 0}, {0, -1}};
+    const Vector3 place = vectorOf(at.x, at.y, at.z);
+    int asked[5];
+    int count = 0;
+    bool found = false;
+    for (const auto& side : kAround) {
+        alignas(16) int id[8] = {};
+        const Vector3 from = vectorOf(at.x + side[0] * kJunctionsAround, at.y + side[1] * kJunctionsAround, at.z);
+        if (!vh::invoke<bool>(kJunctionIdAt, from, reinterpret_cast<Any>(id))) continue;
+        if (std::find(asked, asked + count, id[0]) != asked + count) continue;
+        asked[count++] = id[0];
+        const int index = vh::invoke<int>(kJunctionEntranceAt, id[0], place);
+        alignas(16) uint32_t info[64] = {};  // more room than the 0x40 bytes it needs
+        if (index < 0 || !vh::invoke<bool>(kJunctionEntranceInfo, id[0], index, reinterpret_cast<Any>(info))) continue;
+        const guides::Point here = {floatAt(info, 0), floatAt(info, 1), floatAt(info, 2)};
+        if (found && flatDistance(here, at) >= flatDistance(*entrance, at)) continue;
+        found = true;
+        *entrance = here;
+        const float heading = floatAt(info, kInfoHeading) * 3.14159265f / 180;
+        *dirX = -std::sin(heading);
+        *dirY = std::cos(heading);
+    }
+    return found;
+}
+
+// Finds out where the search takes its flags, once. FALSE while that isn't known.
+bool knowLayout(const world::Pose& player, int& layout) {
+    if (!nativeExists(kFindNode) || !nativeExists(kNodeValid) || !nativeExists(kNodePosition)) return false;
+    if (layout != 0) return true;
+    // The search obeys the flags when it finds a node here, but no water node. 0x14 has to be first: tried at 0x18
+    // while 0x14 is right, the flag would mean another one, and the test would pass.
+    constexpr float kNear = 15;
+    const Vector3 here = vectorOf(player.x, player.y, player.z);
+    if (nodeWith(here, kNear, -1, 0x14) == -1) return false;
+    for (const int at : {0x14, 0x18})
+        if (layout == 0 && nodeWith(here, kNear, kNodeWater, at) == -1) layout = at;
+    return layout != 0;
+}
+
+}  // namespace
+
+// In front of the player, near enough to be what they wait for.
+static bool inFront(const world::Pose& player, const guides::Point& at, float* ahead) {
+    const float dx = at.x - player.x, dy = at.y - player.y;
+    *ahead = dx * player.forwardX + dy * player.forwardY;
+    return *ahead > 0 && *ahead < kCrossingAhead &&
+           std::fabs(dx * player.forwardY - dy * player.forwardX) < kCrossingSide &&
+           std::fabs(at.z - player.z) < kCrossingHeight;
+}
+
+Crossing::Place Crossing::findGate(const world::Pose& player) const {
+    Place best;
+    if (!nativeExists(kClosestObject)) return best;
+    // Searched from ahead, so that the gate just behind the player doesn't hide the one in front.
+    const Vector3 middle = vectorOf(player.x + player.forwardX * kCrossingAhead / 2,
+                                    player.y + player.forwardY * kCrossingAhead / 2, player.z);
+    for (const uint64_t model : kGateModels) {
+        const Object gate = vh::invoke<Object>(kClosestObject, middle, kCrossingAhead / 2 + 5, model, FALSE, FALSE, FALSE);
+        if (!gate.valid() || !ENTITY::DOES_ENTITY_EXIST(gate)) continue;
+        const Vector3 at = ENTITY::GET_ENTITY_COORDS(gate, FALSE);
+        Place place;
+        place.at = {at.x, at.y, at.z};
+        place.found = inFront(player, place.at, &place.ahead);
+        if (place.found && (!best.found || place.ahead < best.ahead)) best = place;
+    }
+    return best;
+}
+
+Crossing::Place Crossing::findNode(const world::Pose& player) {
+    Place place;
+    if (!knowLayout(player, layout_)) return place;
+    const Vector3 middle = vectorOf(player.x + player.forwardX * kCrossingAhead / 2,
+                                    player.y + player.forwardY * kCrossingAhead / 2, player.z);
+    const int id = nodeWith(middle, kCrossingAhead / 2 + 3, kNodeRailwayCrossing, layout_);
+    if (id == -1) return place;
+    place.at = nodeAt(id);
+    place.found = inFront(player, place.at, &place.ahead);
+    return place;
+}
+
+// Level with the road, at eight heights, and halfway between those every other time: the gate's arm is thin.
+void Crossing::castRays(const world::Player& player) {
+    down_ = false;
+    hitAt_ = -1;
+    hitModel_ = 0;
+    if (!nativeExists(kRay) || !nativeExists(kRayResult) || !nativeExists(kModelOf)) return;
+    const Vehicle mine = PED::GET_VEHICLE_PED_IS_USING(PLAYER::PLAYER_PED_ID(), FALSE);
+    const guides::Ground ground = groundUnder(player);
+    oddRays_ = !oddRays_;
+    for (int i = 0; i < kRays && !down_; ++i) {
+        const float up = kLowestRay + kRayStep * (static_cast<float>(i) + (oddRays_ ? 0.5f : 0.0f));
+        const guides::Point end = guides::onRoad(ground, kRayLength, 0);
+        const Vector3 from = vectorOf(player.pose.x, player.pose.y, player.pose.z + up);
+        const Vector3 to = vectorOf(end.x, end.y, end.z + ground.below + up);
+        constexpr int kEverything = -1, kGlassStops = 4;
+        const int handle = vh::invoke<int>(kRay, from, to, kEverything, mine, kGlassStops);
+        if (handle == 0) return;  // the game has only a few results to give out at a time
+        alignas(16) uint64_t hit[2] = {};
+        alignas(16) float at[4] = {}, normal[4] = {};
+        alignas(16) Entity entity[1] = {};
+        const int state = vh::invoke<int>(kRayResult, handle, reinterpret_cast<Any>(hit), reinterpret_cast<Any>(at),
+                                          reinterpret_cast<Any>(normal), reinterpret_cast<Any>(entity), TRUE);
+        if (state != 2) return;
+        if (static_cast<uint32_t>(hit[0]) == 0 || !entity[0].valid()) continue;
+        const uint64_t model = vh::invoke<uint64_t>(kModelOf, entity[0]);
+        down_ = std::find(std::begin(kGateModels), std::end(kGateModels), model) != std::end(kGateModels);
+        const float distance = std::hypot(at[0] - from.x, at[1] - from.y);
+        if (down_ || hitAt_ < 0 || distance < hitAt_) {
+            hitAt_ = distance;
+            hitModel_ = model;
+        }
+    }
+}
+
+// The nearest car of a train, on this level.
+void Crossing::findTrain(const world::Pose& player, uint32_t nowMs) {
+    if (trainRead_ && nowMs - trainAt_ < kTrainMs) return;
+    trainRead_ = true;
+    trainAt_ = nowMs;
+    train_ = -1;
+    if (!nativeExists(kIsTrain) || !nativeExists(kModelOf)) return;
+    std::vector<Entity> found;
+    vehiclesNear(PLAYER::PLAYER_PED_ID(), player, kTrainAround, found);
+    // What is a train stays one, so each vehicle is only asked once while it is on the list.
+    std::vector<Seen> before;
+    before.swap(vehicles_);
+    for (const Entity& e : found) {
+        const world::Id id = idOf(e);
+        const auto same = [&](const Seen& v) { return v.id == id; };
+        if (std::any_of(vehicles_.begin(), vehicles_.end(), same)) continue;
+        const auto known = std::find_if(before.begin(), before.end(), same);
+        if (known == before.end() && !ENTITY::DOES_ENTITY_EXIST(e)) continue;
+        const bool train = known != before.end() ? known->train : vh::invoke<bool>(kIsTrain, vh::invoke<uint64_t>(kModelOf, e));
+        vehicles_.push_back({id, train});
+        if (!train || !ENTITY::DOES_ENTITY_EXIST(e)) continue;
+        const Vector3 at = ENTITY::GET_ENTITY_COORDS(e, FALSE);
+        if (std::fabs(at.z - player.z) > kTrainHeight) continue;
+        const float distance = std::hypot(at.x - player.x, at.y - player.y);
+        if (train_ < 0 || distance < train_) train_ = distance;
+    }
+}
+
+const char* Crossing::closedBy() const {
+    if (down_) return "by the gate";
+    if (heldByGame_ && (node_.found || (train_ >= 0 && train_ < kTrainAround))) return "by the game";
+    if (node_.found && train_ >= 0 && train_ < kTrainClose) return "by a train";
+    return nullptr;
+}
+
+bool Crossing::read(const world::Player& player, bool standing, uint32_t nowMs) {
+    if (!fresh_ || nowMs - foundAt_ >= kCrossingMs) {
+        node_ = findNode(player.pose);
+        foundAt_ = nowMs;
+    }
+    if (!standing) {
+        down_ = heldByGame_ = false;
+        hitAt_ = -1;
+        hitModel_ = 0;
+    } else if (!fresh_ || nowMs - rayAt_ >= kRayMs) {
+        castRays(player);
+        heldByGame_ = nativeExists(kStoppedAtLights) &&
+                      VEHICLE::IS_VEHICLE_STOPPED_AT_TRAFFIC_LIGHTS(
+                          PED::GET_VEHICLE_PED_IS_USING(PLAYER::PLAYER_PED_ID(), FALSE));
+        rayAt_ = nowMs;
+    }
+    fresh_ = true;
+    if (!standing) return false;
+    if (node_.found || heldByGame_) findTrain(player.pose, nowMs);
+    return closedBy() != nullptr;
+}
+
+void Crossing::readExtras(const world::Player& player, uint32_t nowMs) {
+    if (!extras_ || nowMs - gateAt_ >= kCrossingMs) {
+        gate_ = findGate(player.pose);
+        gateAt_ = nowMs;
+    }
+    extras_ = true;
+    findTrain(player.pose, nowMs);
+}
+
+std::string Crossing::describe() const {
+    char gate[24] = "none", node[24] = "none", hit[48] = "nothing", train[24] = "none";
+    if (gate_.found) std::snprintf(gate, sizeof(gate), "%.0f m", gate_.ahead);
+    if (node_.found) std::snprintf(node, sizeof(node), "%.0f m", node_.ahead);
+    if (layout_ == 0) std::snprintf(node, sizeof(node), "can't search");
+    if (down_)
+        std::snprintf(hit, sizeof(hit), "GATE DOWN %.0f m", hitAt_);
+    else if (hitAt_ >= 0)
+        std::snprintf(hit, sizeof(hit), "%016llX %.0f m", static_cast<unsigned long long>(hitModel_), hitAt_);
+    if (train_ >= 0) std::snprintf(train, sizeof(train), "%.0f m", train_);
+    char text[224];
+    std::snprintf(text, sizeof(text), "crossing: gate %s, road mark %s, in the way: %s, train %s, game says you're %s", gate,
+                  node, hit, train, heldByGame_ ? "held at a light" : "not held");
+    return text;
+}
+
+panel::Crossing Crossing::seen() const {
+    panel::Crossing c;
+    c.canSearch = layout_ != 0;
+    if (gate_.found) c.gate = gate_.ahead;
+    if (node_.found) c.roadMark = node_.ahead;
+    c.inTheWay = hitAt_;
+    c.model = hitModel_;
+    c.gateDown = down_;
+    c.train = train_;
+    c.heldByGame = heldByGame_;
+    c.closedBy = closedBy();
+    return c;
+}
+
+bool Crossing::gate(guides::Point* out) const {
+    if (gate_.found) *out = gate_.at;
+    return gate_.found;
+}
+
+bool Crossing::node(guides::Point* out) const {
+    if (node_.found) *out = node_.at;
+    return node_.found;
+}
+
+void StopSign::clear() {
+    const int layout = layout_;
+    *this = {};
+    layout_ = layout;
+}
+
+bool StopSign::read(const world::Player& player, const Junction& junction, bool askEntrance, uint32_t nowMs) {
+    if (fresh_ && nowMs - readAt_ < kStopSignMs) return here();
+    clear();
+    fresh_ = true;
+    readAt_ = nowMs;
+    const world::Pose& p = player.pose;
+    if (!knowLayout(p, layout_)) return false;
+    const auto along = [&](const guides::Point& at) { return (at.x - p.x) * p.forwardX + (at.y - p.y) * p.forwardY; };
+    const auto aside = [&](const guides::Point& at) { return std::fabs((at.x - p.x) * p.forwardY - (at.y - p.y) * p.forwardX); };
+
+    constexpr float kMiddle = (kSignAhead - kSignBehind) / 2, kReach = (kSignAhead + kSignBehind) / 2;
+    const int sign = nodeWith(vectorOf(p.x + p.forwardX * kMiddle, p.y + p.forwardY * kMiddle, p.z), kReach + 2, kNodeStop, layout_);
+    if (sign == -1) return false;
+    at_ = nodeAt(sign);
+    ahead_ = along(at_);
+    marked_ = ahead_ > -kSignBehind && ahead_ < kSignAhead && aside(at_) < kSignSide && std::fabs(at_.z - p.z) < kCrossingHeight;
+    if (!marked_) return false;
+
+    guides::Point own;
+    float dirX = 0, dirY = 0;
+    const bool atMark = askEntrance && entranceNear(at_, &own, &dirX, &dirY) && flatDistance(own, at_) < kSignAtEntrance;
+    if (atMark) {  // the same as the arrow in the debug view
+        wayOut_ = dirX * p.forwardX + dirY * p.forwardY <= kSameDirection;
+        hasEntrance_ = atEntrance_ = !wayOut_;
+        entrance_ = own;
+        entranceAhead_ = along(own);
+    } else if ((hasEntrance_ = junction.position(&entrance_))) {
+        entranceAhead_ = along(entrance_);
+        atEntrance_ = flatDistance(entrance_, at_) < kSignToEntrance &&
+                      std::fabs(entrance_.z - at_.z) < kCrossingHeight;
+    }
+    guides::Point other;
+    if (!atMark) wayOut_ = junction.oncoming(&other) && flatDistance(other, at_) < kSignAtEntrance;
+    const int middle = nodeWith(vectorOf(at_.x, at_.y, at_.z), kSignToJunction, kNodeJunction, layout_);
+    hasJunction_ = middle != -1;
+    if (!hasJunction_) return here();
+    junction_ = nodeAt(middle);
+    junctionAhead_ = along(junction_);
+    beyond_ = junctionAhead_ > kPastSign && junctionAhead_ - ahead_ > kPastSign &&
+                   aside(junction_) < kJunctionSide &&
+                   std::fabs(junction_.z - p.z) < kCrossingHeight;
+    return here();
+}
+
+std::string StopSign::describe() const {
+    char mark[48] = "none", entrance[48] = "none", junction[64] = "none";
+    if (marked_) std::snprintf(mark, sizeof(mark), "%.0f m at %.1f %.1f", ahead_, at_.x, at_.y);
+    if (layout_ == 0) std::snprintf(mark, sizeof(mark), "can't search");
+    if (hasEntrance_)
+        std::snprintf(entrance, sizeof(entrance), "%.1f %.1f%s", entrance_.x, entrance_.y, atEntrance_ ? "" : " (too far)");
+    if (wayOut_) std::snprintf(entrance, sizeof(entrance), "for another direction");
+    if (hasJunction_)
+        std::snprintf(junction, sizeof(junction), "%.1f %.1f%s", junction_.x, junction_.y, beyond_ ? "" : " (not beyond it)");
+    char text[256];
+    std::snprintf(text, sizeof(text), "stop sign: road mark %s, entrance %s, nearest junction %s", mark, entrance, junction);
+    return text;
+}
+
+panel::StopSign StopSign::seen() const {
+    panel::StopSign s;
+    s.canSearch = layout_ != 0;
+    s.marked = marked_;
+    s.roadMark = ahead_;
+    s.hasJunction = here();
+    s.junction = beyond_ ? junctionAhead_ : entranceAhead_;
+    s.entranceOnly = !beyond_;
+    s.here = here();
+    return s;
+}
+
+bool StopSign::node(guides::Point* out) const {
+    if (marked_) *out = at_;
+    return marked_;
+}
+
+void StopMarks::read(const world::Player& player, bool askEntrance, uint32_t nowMs) {
+    const world::Pose& p = player.pose;
+    if (!knowLayout(p, layout_)) return;
+    const guides::Point here = {p.x, p.y, p.z};
+    const auto place = [](const std::pair<int, int>& cell) { return guides::Point{static_cast<float>(cell.first) * kMarkGrid, static_cast<float>(cell.second) * kMarkGrid, 0}; };
+    // A bit further than they are looked for, so that they don't come and go at the edge.
+    const auto gone = [&](const guides::Point& at) { return flatDistance(at, here) > kMarkRange + 2 * kMarkGrid; };
+    known_.erase(std::remove_if(known_.begin(), known_.end(), [&](const Known& k) { return gone(k.mark.at); }), known_.end());
+    for (auto it = searched_.begin(); it != searched_.end();)
+        it = gone(place(it->first)) || nowMs - it->second >= kMarkAgainMs ? searched_.erase(it) : std::next(it);
+
+    // The nearest places that haven't been asked.
+    std::vector<std::pair<float, std::pair<int, int>>> left;
+    const int middleX = static_cast<int>(std::lround(p.x / kMarkGrid)), middleY = static_cast<int>(std::lround(p.y / kMarkGrid));
+    constexpr int kCells = static_cast<int>(kMarkRange / kMarkGrid) + 1;
+    for (int x = middleX - kCells; x <= middleX + kCells; ++x)
+        for (int y = middleY - kCells; y <= middleY + kCells; ++y) {
+            const float distance = flatDistance(place({x, y}), here);
+            if (distance <= kMarkRange && !searched_.count({x, y})) left.push_back({distance, {x, y}});
+        }
+    const size_t now = std::min(left.size(), static_cast<size_t>(kMarksAFrame));
+    std::partial_sort(left.begin(), left.begin() + static_cast<std::ptrdiff_t>(now), left.end());
+    for (size_t i = 0; i < now; ++i) {
+        const guides::Point at = place(left[i].second);
+        searched_[left[i].second] = nowMs;
+        const int id = nodeWith(vectorOf(at.x, at.y, p.z), kMarkReach, kNodeStop, layout_);
+        if (id == -1 || std::any_of(known_.begin(), known_.end(), [&](const Known& k) { return k.id == id; })) continue;
+        Known found{id, {}, -1, false, false, 0};
+        found.mark.at = nodeAt(id);
+        known_.push_back(found);
+    }
+
+    // One mark's direction in a frame.
+    if (!askEntrance) return;
+    for (Known& k : known_) {
+        if (k.asked && nowMs - k.askedAt < kDirectionAgainMs) continue;
+        k.asked = true;
+        k.askedAt = nowMs;
+        guides::Point entrance;
+        float dirX = 0, dirY = 0;
+        // Asked again and again, also when known: a junction that is nearer may only be loaded now.
+        if (entranceNear(k.mark.at, &entrance, &dirX, &dirY)) {
+            const float distance = flatDistance(entrance, k.mark.at);
+            if (k.entranceAt < 0 || distance < k.entranceAt - 0.1f) {
+                k.entranceAt = distance;
+                if (distance < kSignAtEntrance) k.mark = {k.mark.at, true, dirX, dirY};
+                k.told = false;
+            }
+        }
+        break;
+    }
+}
+
+std::vector<StopMarks::Mark> StopMarks::marks() const {
+    std::vector<Mark> out;
+    for (const Known& k : known_) out.push_back(k.mark);
+    return out;
+}
+
+std::string StopMarks::news() {
+    for (Known& k : known_) {
+        if (k.told || !k.asked) continue;
+        k.told = true;
+        char way[64] = "direction unknown, no junction entrance near";
+        if (k.mark.hasDirection)
+            std::snprintf(way, sizeof(way), "traffic drives %.2f %.2f, entrance %.1f m off", k.mark.dirX, k.mark.dirY, k.entranceAt);
+        else if (k.entranceAt >= 0)
+            std::snprintf(way, sizeof(way), "direction unknown, nearest entrance %.1f m off", k.entranceAt);
+        char text[128];
+        std::snprintf(text, sizeof(text), "stop mark at %.1f %.1f: %s", k.mark.at.x, k.mark.at.y, way);
+        return text;
+    }
+    return {};
 }
 
 bool Horns::available() { return nativeExists(kSetHornEnabled); }
@@ -340,7 +856,9 @@ void Horns::apply(const std::vector<world::Id>& muted, uint32_t nowMs) {
             ++it;
         }
     }
+    size_t done = 0;  // the rest has its turn in the next frames: each car takes about a dozen calls to the game
     for (const world::Id& id : muted) {
+        if (done == kHornsAFrame) break;
         auto it = std::find_if(muted_.begin(), muted_.end(), [&](const Muted& m) { return m.id == id; });
         const bool isNew = it == muted_.end();
         if (!isNew && nowMs - it->at < kRepeatMs) continue;
@@ -354,6 +872,7 @@ void Horns::apply(const std::vector<world::Id>& muted, uint32_t nowMs) {
         }
         it->at = nowMs;
         silence(*it);
+        ++done;
     }
 }
 

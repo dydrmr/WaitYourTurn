@@ -45,6 +45,10 @@ int main() {
     }
     CHECK(close(middleX, 100)); CHECK(close(middleY, 200)); CHECK(close(box[0][0].x, box[0][4].x));
 
+    {   // An arrow: from the point to the tip, and the two wings behind the tip on either side.
+        const auto a = guides::arrow({1, 2, 3}, 0, 1, 5); CHECK(a.size() == 5); CHECK(a[0].y == 2); CHECK(a[1].x == 1); CHECK(a[1].y == 7); CHECK(a[3].y == 7);
+        CHECK(a[2].y < 7 && a[4].y < 7); CHECK((a[2].x - 1) * (a[4].x - 1) < 0); CHECK(a[4].z == 3);
+    }
     std::printf(g_failed ? "%d checks failed\n" : "guides: all checks passed\n", g_failed);
     return g_failed != 0;
 }

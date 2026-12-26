@@ -98,6 +98,44 @@ int main() {
         s.update({}, {car(1, -7)}, Light::Red, 16); CHECK(!s.findings().noPassing); CHECK(!s.findings().noHonking); CHECK(s.quiet().empty());
         CHECK(!s.update(me, {car(1, -7)}, Light::Green, 32).noPassing);
     }
+    {   // At a railroad crossing: held up while it is closed, whatever a light says. Not at an open one, nor while driving.
+        const auto held = [&](const world::Player& p, bool down, Light light) {
+            scene::Scene s; const auto& f = s.update(p, {}, light, 0, down); CHECK(f.noPassing == f.atCrossing); CHECK(f.noHonking == f.atCrossing); return f.atCrossing;
+        };
+        CHECK(held(me, true, Light::Unknown)); CHECK(held(me, true, Light::Green)); CHECK(!held(me, false, Light::Unknown));
+        CHECK(!held(me, false, Light::Green)); CHECK(!held(going(5), true, Light::Unknown));
+    }
+    {   // Once it was closed, its opening ends it 1 s later, and the times to honk and pass run from there.
+        scene::Scene s;
+        const auto at = [&](uint32_t ms, bool down, float speed = 0) { return s.update(going(speed), {}, Light::Unknown, ms, down); };
+        CHECK(!at(0, false).noPassing); CHECK(at(500, true).atCrossing); CHECK(at(1400, false).atCrossing); CHECK(at(1500, true).atCrossing);
+        CHECK(at(2400, false).atCrossing); CHECK(!at(2500, false).atCrossing); CHECK(at(2500, false).noHonking); CHECK(at(7300, false).noPassing);
+        CHECK(!at(7500, false).noPassing); CHECK(at(8000, true).atCrossing);
+        CHECK(!at(9000, false, 8).atCrossing); CHECK(!at(9500, false).atCrossing);  // the next stop starts anew
+    }
+    {   // First at a stop sign: held up for 30 s from the stop. Not behind a car, nor while driving.
+        scene::Scene s;
+        const auto at = [&](uint32_t ms, bool sign, float speed, const std::vector<Car>& cars) { return s.update(going(speed), cars, Light::Unknown, ms, false, sign); };
+        const auto both = [](const scene::Findings& f) { return f.noHonking && f.noPassing; };
+        const auto neither = [](const scene::Findings& f) { return !f.noHonking && !f.noPassing; };
+        CHECK(neither(at(0, true, 8, {}))); CHECK(both(at(1000, true, 0, {}))); CHECK(s.findings().atStopSign); CHECK(s.findings().stopSignLeft == 30);
+        CHECK(both(at(30900, true, 0, {}))); CHECK(neither(at(31000, true, 0, {}))); CHECK(s.findings().atStopSign); CHECK(!s.findings().heldUp);  // both end at 30 s
+        CHECK(neither(at(90000, true, 0, {}))); CHECK(neither(at(90100, true, 1.5f, {})));  // creeping forward isn't a new stop
+        // A car or a red light still count after that, with their usual times.
+        CHECK(both(at(91000, true, 0, {car(1, 7)}))); CHECK(both(at(92000, true, 0, {}))); CHECK(!at(93100, true, 0, {}).noHonking); CHECK(at(93100, true, 0, {}).noPassing); CHECK(neither(at(96100, true, 0, {})));
+        CHECK(neither(at(97000, false, 8, {})));
+        // Driving off in time: the usual 2 and 5 s. The next stop has its own 30 s.
+        CHECK(both(at(100000, true, 0, {}))); CHECK(both(at(110000, true, 0, {}))); CHECK(both(at(111000, false, 8, {}))); CHECK(!at(112500, false, 8, {}).noHonking);
+        CHECK(at(112500, false, 8, {}).noPassing); CHECK(neither(at(115500, false, 8, {})));
+        // The time behind another car doesn't count.
+        const std::vector<Car> ahead = {car(1, 7)};
+        CHECK(both(at(200000, true, 0, ahead))); CHECK(!s.findings().atStopSign); CHECK(both(at(260000, true, 0, ahead))); CHECK(both(at(261000, true, 0, {})));
+        CHECK(both(at(290900, true, 0, {}))); CHECK(neither(at(291000, true, 0, {})));
+        // Off when set to 0; a red light has no such limit.
+        scene::Settings zero; zero.stopSignSeconds = 0; scene::Scene off(zero);
+        CHECK(neither(off.update(me, {}, Light::Unknown, 0, false, true)));
+        scene::Scene red; CHECK(both(red.update(me, {}, Light::Red, 0))); CHECK(both(red.update(me, {}, Light::Red, 300000)));
+    }
     {   // No grace at all, when it is set so.
         scene::Settings none; none.honkGraceSeconds = none.passGraceSeconds = 0;
         scene::Scene s(none);

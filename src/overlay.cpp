@@ -49,7 +49,82 @@ void label(const Point& at, const char* text, uint32_t rgba) {
     if (game::toScreen(at, &x, &y)) drawText(text, x, y, kText, rgba, 1);
 }
 
+// The size in pixels of the game's window, asked once a second. ViceHook doesn't tell it.
+struct Window {
+    float width = 1920, height = 1080;
+};
+
+BOOL CALLBACK largestOfOurs(HWND window, LPARAM out) {
+    DWORD process = 0;
+    GetWindowThreadProcessId(window, &process);
+    RECT r{};
+    if (process != GetCurrentProcessId() || !IsWindowVisible(window) || !GetClientRect(window, &r)) return TRUE;
+    RECT& best = *reinterpret_cast<RECT*>(out);
+    if (static_cast<int64_t>(r.right) * r.bottom > static_cast<int64_t>(best.right) * best.bottom) best = r;
+    return TRUE;
+}
+
+const Window& gameWindow() {
+    static Window size;
+    static ULONGLONG askedAt = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (askedAt != 0 && now - askedAt < 1000) return size;
+    askedAt = now;
+    RECT r{};
+    EnumWindows(largestOfOurs, reinterpret_cast<LPARAM>(&r));
+    if (r.right > 0 && r.bottom > 0) size = {static_cast<float>(r.right), static_cast<float>(r.bottom)};
+    return size;
+}
+
 }  // namespace
+
+// Everything here is in pixels, so that it stays small on a large screen.
+void drawPanel(const std::vector<panel::Row>& rows) {
+    constexpr float kFont = 12, kMargin = 12, kPad = 8, kWidth = 244, kValueAt = 88;
+    constexpr float kRow = 16, kVerdict = 22, kHeading = 22;
+    constexpr uint32_t kBack = 0x0C1016C8, kBackVerdict = 0xFFFFFF1C, kDivider = 0xFFFFFF30, kLabel = 0xC8D0DAFF;
+    const Window& window = gameWindow();
+    const auto rect = [&](float x, float y, float w, float h, uint32_t rgba) {
+        drawRect(x / window.width, y / window.height, w / window.width, h / window.height, rgba);
+    };
+    const auto text = [&](const std::string& s, float x, float y, uint32_t rgba) {
+        drawText(s.c_str(), x / window.width, y / window.height, kFont / window.height, rgba, 0);
+    };
+
+    float height = kPad;
+    for (const panel::Row& row : rows)
+        height += row.kind == panel::Row::Verdict ? kVerdict + 4 : row.kind == panel::Row::Heading ? kHeading : kRow;
+    rect(kMargin, kMargin, kWidth, height, kBack);
+
+    const float left = kMargin + kPad;
+    float y = kMargin;
+    for (const panel::Row& row : rows) {
+        switch (row.kind) {
+            case panel::Row::Verdict:
+                rect(kMargin, y, kWidth, kVerdict, kBackVerdict);
+                rect(kMargin, y, 3, kVerdict, row.colour);
+                text(row.label, left, y + 4, row.colour);
+                drawText("Wait Your Turn", (kMargin + kWidth - kPad) / window.width, (y + 4) / window.height,
+                         kFont / window.height, panel::kGrey, 2);
+                y += kVerdict + 4;
+                break;
+            case panel::Row::Heading:
+                rect(left, y + 3, kWidth - 2 * kPad, 1, kDivider);
+                text(row.label, left, y + 6, row.colour);
+                y += kHeading;
+                break;
+            case panel::Row::Note:
+                text(row.label, left, y, row.colour);
+                y += kRow;
+                break;
+            case panel::Row::Pair:
+                text(row.label, left, y, kLabel);
+                text(row.value, left + kValueAt, y, row.colour);
+                y += kRow;
+                break;
+        }
+    }
+}
 
 void draw(const guides::Ground& ground, const scene::Settings& settings, const scene::Findings& findings,
           scene::Light light, const game::Junction& junction, bool asRed) {
@@ -83,6 +158,41 @@ void draw(const guides::Ground& ground, const scene::Settings& settings, const s
                       scene::nameOf(light), junction.secondsLeft());
     label(top, text, lightColour);
     if (asRed) label({top.x, top.y, top.z + 0.7f}, "TREATED AS RED", colourOf(scene::Light::Red));
+}
+
+void drawCrossing(const game::Crossing& crossing, bool closed) {
+    const uint32_t colour = colourOf(closed ? scene::Light::Red : scene::Light::Unknown);
+    Point at;
+    if (crossing.gate(&at)) {
+        path(guides::ring(at, 1.0f), kLine, colour);
+        label({at.x, at.y, at.z + 2.0f}, "crossing gate", colour);
+    }
+    if (crossing.node(&at)) {
+        path(guides::ring(at, 2.0f), kLine, colour);
+        label({at.x, at.y, at.z + 1.0f}, "crossing road mark", colour);
+    }
+}
+
+void drawStopSign(const game::StopSign& sign) {
+    Point at;
+    if (!sign.node(&at)) return;
+    const uint32_t colour = colourOf(sign.seen().here ? scene::Light::Red : scene::Light::Unknown);
+    path(guides::ring(at, 1.2f), kLine, colour);
+    label({at.x, at.y, at.z + 1.0f}, "stop sign road mark", colour);
+}
+
+void drawStopMarks(const std::vector<game::StopMarks::Mark>& marks, const game::StopSign& sign) {
+    Point mine;
+    const bool here = sign.node(&mine) && sign.seen().here;
+    for (const game::StopMarks::Mark& mark : marks) {
+        const Point at = {mark.at.x, mark.at.y, mark.at.z + 0.1f};
+        float x = 0, y = 0;  // each point costs a call to the game, so nothing is drawn of what is out of view
+        if (!game::toScreen(at, &x, &y) || x < -0.1f || x > 1.1f || y < -0.1f || y > 1.1f) continue;
+        const uint32_t colour = colourOf(here && mine.x == mark.at.x && mine.y == mark.at.y ? scene::Light::Red : scene::Light::Unknown);
+        path(guides::ring(at, 1.2f), kLine, colour);
+        if (mark.hasDirection) path(guides::arrow(at, mark.dirX, mark.dirY, 5.0f), kLine, colour);
+        label({at.x, at.y, at.z + 1.0f}, mark.hasDirection ? "stop mark" : "stop mark, direction unknown", colour);
+    }
 }
 
 void drawQuiet(const guides::Ground& ground, const scene::Settings& settings, const std::vector<world::Car>& cars,

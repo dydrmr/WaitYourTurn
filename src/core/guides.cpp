@@ -51,6 +51,15 @@ std::vector<Point> ring(const Point& middle, float radius) {
     return points;
 }
 
+std::vector<Point> arrow(const Point& from, float dirX, float dirY, float length) {
+    constexpr float kHead = 1.4f;
+    const Point tip = {from.x + dirX * length, from.y + dirY * length, from.z};
+    const auto wing = [&](float side) {
+        return Point{tip.x - (dirX + dirY * side * 0.7f) * kHead, tip.y - (dirY - dirX * side * 0.7f) * kHead, tip.z};
+    };
+    return {from, tip, wing(-1), tip, wing(1)};
+}
+
 std::vector<std::vector<Point>> carBox(const world::Pose& car) {
     constexpr float kHalfLength = 2.4f, kHalfWidth = 1.0f, kUp = 1.1f;
     Ground bottom;

@@ -68,6 +68,7 @@ Config Config::load(HMODULE module) {
     s.honkRange = readNumber(c.path_, L"HonkRange", s.honkRange, 5, 75);
     s.honkGraceSeconds = readNumber(c.path_, L"HonkGraceSeconds", s.honkGraceSeconds, 0, 60);
     s.passGraceSeconds = readNumber(c.path_, L"PassGraceSeconds", s.passGraceSeconds, 0, 60);
+    s.stopSignSeconds = readNumber(c.path_, L"StopSignSeconds", s.stopSignSeconds, 0, 600);
     return c;
 }
 

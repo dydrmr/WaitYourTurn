@@ -1,5 +1,6 @@
 #include "scene.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace scene {
@@ -11,6 +12,7 @@ constexpr float kNextLanes = 5.5f;      // how far to the side the lanes beside 
 constexpr float kStillSpeed = 0.5f;
 constexpr float kQueueSpeed = 3.0f;     // a car in front that is faster than this is driving off
 constexpr float kInFront = 3.0f;        // nearer than this it is beside the player: two cars can't be in one place
+constexpr uint32_t kOpenAgainMs = 1000;    // not seen closed for this long, a crossing is open again
 constexpr float kWitnessAhead = 15.0f;  // further on is past the junction
 
 // Where a car is, seen from the player's.
@@ -40,14 +42,41 @@ const char* nameOf(Light light) {
 Light ignoringGreen(Light light) { return light == Light::Unknown ? light : Light::Red; }
 
 const Findings& Scene::update(const world::Player& player, const std::vector<world::Car>& cars, Light light,
-                              uint32_t nowMs) {
-    const Findings before = now_;
+                              uint32_t nowMs, bool crossingClosed, bool stopSign) {
+    Findings before = now_;
     now_ = {};
     quiet_.clear();
-    if (!player.driving) return now_;
+    if (!player.driving) {
+        closedSeen_ = signSeen_ = signOver_ = false;
+        return now_;
+    }
 
     now_.stopped = player.pose.speed < (before.stopped ? settings_.goSpeed : settings_.stopSpeed);
-    if (now_.stopped) look(player.pose, cars, light);
+    if (now_.stopped) {
+        look(player.pose, cars, light);
+        if (crossingClosed) {
+            closedSeen_ = true;
+            closedAt_ = nowMs;
+        }
+        // An open crossing is no reason to wait. A single look can miss the thin arm.
+        now_.atCrossing = closedSeen_ && nowMs - closedAt_ < kOpenAgainMs;
+        now_.atStopSign = stopSign && !now_.carAhead;
+        if (now_.atStopSign && !signSeen_) {
+            signSeen_ = true;
+            signAt_ = nowMs;
+        }
+        if (now_.atStopSign && !signOver_) {
+            now_.stopSignLeft = std::max(0.0f, settings_.stopSignSeconds - static_cast<float>(nowMs - signAt_) / 1000);
+            // The time is up: they may honk and pass right now, without the times that follow a clear way.
+            if (now_.stopSignLeft <= 0) {
+                signOver_ = true;
+                before.noHonking = before.noPassing = false;
+            }
+        }
+        now_.heldUp = now_.heldUp || now_.atCrossing || now_.stopSignLeft > 0;
+    } else {
+        closedSeen_ = signSeen_ = signOver_ = false;
+    }
     if (now_.heldUp) heldUpAt_ = nowMs;
     const float clearFor = static_cast<float>(nowMs - heldUpAt_) / 1000;
     now_.noHonking = now_.heldUp || (before.noHonking && clearFor < settings_.honkGraceSeconds);

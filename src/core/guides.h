@@ -31,6 +31,9 @@ std::vector<Point> behind(const Ground& ground, float radius);
 // A ring lying flat.
 std::vector<Point> ring(const Point& middle, float radius);
 
+// An arrow lying flat, from a point in a direction (a unit vector), as one line to draw.
+std::vector<Point> arrow(const Point& from, float dirX, float dirY, float length);
+
 // A box around a car, as lines to draw: the bottom, the top and the four posts. It has one size for every car.
 std::vector<std::vector<Point>> carBox(const world::Pose& car);
 
