@@ -29,6 +29,58 @@ double clockMs() {
     return static_cast<double>(now.QuadPart) / perMs;
 }
 
+// What one reading of that clock takes. Usually far below a microsecond, but not on every PC.
+double clockCost() {
+    constexpr int kTimes = 1000;
+    const double from = clockMs();
+    for (int i = 0; i < kTimes; ++i) clockMs();
+    return (clockMs() - from) / kTimes;
+}
+
+constexpr char kVersion[] = "1.2.0";
+
+// What a screenshot has to tell about the PC, and ViceHook's own count for this mod: the one in ViceMenu > Mods. All looked
+// up, as some of it isn't in an older ViceHook.
+class About {
+public:
+    About() {
+        const HMODULE hook = GetModuleHandleW(L"ViceHook.dll");
+        const auto find = [&](const char* name) { return reinterpret_cast<void*>(GetProcAddress(hook, name)); };
+        const auto build = reinterpret_cast<decltype(&getHookBuild)>(find("getHookBuild"));
+        const auto gameName = reinterpret_cast<decltype(&getGameBuildName)>(find("getGameBuildName"));
+        count_ = reinterpret_cast<decltype(&getPluginCount)>(find("getPluginCount"));
+        info_ = reinterpret_cast<decltype(&getPluginInfo)>(find("getPluginInfo"));
+        time_ = reinterpret_cast<decltype(&getPluginTime)>(find("getPluginTime"));
+        char text[64] = "";
+        if (build) build(text, sizeof(text));
+        hook_ = text[0] ? text : "unknown";
+        text[0] = 0;
+        if (gameName) gameName(text, sizeof(text));
+        if (!text[0]) std::snprintf(text, sizeof(text), "unknown, %u", getGameVersion());
+        game_ = text;
+    }
+    void fill(panel::Performance& p) const {
+        p.mod = kVersion;
+        p.hook = hook_;
+        p.game = game_;
+        if (!count_ || !info_) return;
+        const int count = count_();
+        for (int i = 0; i < count; ++i) {
+            char name[64] = "";
+            uint32_t error = 0;
+            if (info_(i, name, sizeof(name), &error) < 0 || error != 0) continue;
+            ++p.plugins;
+            if (time_ && _strnicmp(name, "WaitYourTurn", 12) == 0) p.hookAverage = time_(i, &p.hookMost);
+        }
+    }
+
+private:
+    decltype(&getPluginCount) count_ = nullptr;
+    decltype(&getPluginInfo) info_ = nullptr;
+    decltype(&getPluginTime) time_ = nullptr;
+    std::string hook_, game_;
+};
+
 void log(const std::string& text) { logLine(("WaitYourTurn: " + text).c_str()); }
 
 // ViceHook 0.12.0's menu pages: looked up, so that the plugin also loads in an older ViceHook.
@@ -185,19 +237,15 @@ void scriptMain() {
     g_horns = &horns;
     g_stopForMe = &stopForMe;
     registerUnload();
-    cost::Meter meter;
-    bool metering = false;
-    double frameAt = 0, modMs = 0, debugMs = 0;  // the frame before: when it began and what it took
+    const About about;
+    panel::Performance performance;
+    uint32_t aboutAt = 0, scannedAt = 0;
+    cost::Profiler& profiler = cost::profiler();
+    profiler.setClock(clockMs, clockCost());
     for (;;) {
+        profiler.endFrame();
         WAIT(0);
-        if (!g_config.debug)
-            metering = false;
-        else if (metering)
-            meter.add(frameAt, modMs, debugMs);
-        else
-            meter = {};
-        frameAt = clockMs();
-        debugMs = 0;
+        profiler.beginFrame(g_config.debug);
         if (g_greenKeyPressed && g_config.debug) toggleIgnoreGreen();  // a testing aid: the key does nothing without debug
         g_greenKeyPressed = false;
         const uint32_t now = game::timeMs();
@@ -205,29 +253,34 @@ void scriptMain() {
         const bool slow = player.driving && player.pose.speed < g_config.scene.goSpeed;
         const bool debug = g_config.debug && player.driving;
 
-        // Until the player is slow, only the debug view asks for the light and the crossing, so the time goes to it.
-        const double lookAt = clockMs();
         scene::Light light = scene::Light::Unknown;
-        if ((slow || debug) && canReadLight && g_config.readLight)  // debug mode shows it while driving up to it too
-            light = junction.read(player, now);
-        else
-            junction.clear();
+        bool closed = false, sign = false;
+        const auto lookAhead = [&] {
+            if ((slow || debug) && canReadLight && g_config.readLight)  // debug mode shows it while driving up to it too
+                light = junction.read(player, now);
+            else
+                junction.clear();
+            if (slow || debug)
+                closed = crossing.read(player, slow, now);
+            else
+                crossing.clear();
+            // Where the player's side has a traffic light, that is what counts.
+            if ((slow || debug) && light == scene::Light::Unknown)
+                sign = stopSign.read(player, junction, canReadLight && g_config.readLight, now);
+            else
+                stopSign.clear();
+        };
+        if (slow || !debug) {
+            lookAhead();
+        } else {  // until the player is slow, only the debug view asks for these, so the time goes to it
+            const cost::Timer timer(cost::Part::Debug);
+            lookAhead();
+        }
         const scene::Light treated = g_config.debug && g_config.ignoreGreen ? scene::ignoringGreen(light) : light;
-
-        bool closed = false;
-        if (slow || debug)
-            closed = crossing.read(player, slow, now);
-        else
-            crossing.clear();
-        // Where the player's side has a traffic light, that is what counts.
-        bool sign = false;
-        if ((slow || debug) && light == scene::Light::Unknown)
-            sign = stopSign.read(player, junction, canReadLight && g_config.readLight, now);
-        else
-            stopSign.clear();
-        const double extrasAt = clockMs();
-        if (debug) crossing.readExtras(player, now);
-        debugMs = clockMs() - (slow ? extrasAt : lookAt);
+        if (debug) {
+            const cost::Timer timer(cost::Part::Debug);
+            crossing.readExtras(player, now);
+        }
 
         // The cars also matter while the player drives off and those behind are still quiet.
         // The drivers at a red light are asked too unless the light says red already: a turn arrow isn't in the reading.
@@ -243,10 +296,8 @@ void scriptMain() {
         if (canMark) stopForMe.set(findings.noPassing, now);
         horns.apply(mute ? surroundings.quiet() : nobody, now);
 
-        const double drawAt = clockMs();
-        modMs = drawAt - frameAt - debugMs;
-        metering = g_config.debug;
         if (!debug) continue;
+        const cost::Timer drawing(cost::Part::Debug);
         const guides::Ground ground = game::groundUnder(player);
         overlay::draw(ground, g_config.scene, findings, light, junction, treated != light);
         overlay::drawCrossing(crossing, findings.atCrossing);
@@ -275,13 +326,32 @@ void scriptMain() {
         state.ignoringGreen = g_config.ignoreGreen;
         state.crossing = crossing.seen();
         state.stopSign = stopSign.seen();
-        state.cost = meter.cost();
-        overlay::drawPanel(panel::rows(state));
+        overlay::drawPanel(panel::rows(state), 0);
+
+        performance.cost = profiler.cost();
+        if (aboutAt == 0 || now - aboutAt >= 1000) {
+            performance.plugins = 0;
+            about.fill(performance);
+            const game::Lists lists = game::listed();
+            performance.gameCars = lists.game;
+            performance.hookCars = lists.hook;
+            performance.wholeList = traffic.wholeList();
+            aboutAt = now;
+        }
+        // Once a minute, as it may take milliseconds.
+        if (slow && (scannedAt == 0 || now - scannedAt >= 60000)) {
+            const double from = clockMs(), mb = game::scanMemory();
+            if (mb >= 0) {
+                performance.scanMs = clockMs() - from;
+                performance.scanMb = mb;
+                scannedAt = now;
+            }
+        }
+        overlay::drawPanel(panel::rows(performance), 1);
         const std::string known = crossing.describe();
-        logCrossing(findings, light, known, closed || state.crossing.heldByGame || state.crossing.train >= 0 || state.crossing.roadMark >= 0, now);
+        logCrossing(findings, light, known, closed || state.crossing.heldByGame || state.crossing.train >= 0 || state.crossing.roadMark >= 0 || state.crossing.bridgeMark >= 0, now);
         guides::Point entrance;
         logStopSign(findings, stopSign, player.pose, light == scene::Light::Unknown && junction.position(&entrance), now);
-        debugMs += clockMs() - drawAt;
     }
 }
 

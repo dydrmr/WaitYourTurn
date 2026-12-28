@@ -79,10 +79,10 @@ const Window& gameWindow() {
 }  // namespace
 
 // Everything here is in pixels, so that it stays small on a large screen.
-void drawPanel(const std::vector<panel::Row>& rows) {
-    constexpr float kFont = 12, kMargin = 12, kPad = 8, kWidth = 244, kValueAt = 88;
+void drawPanel(const std::vector<panel::Row>& rows, int column) {
+    constexpr float kFont = 12, kMargin = 12, kPad = 8, kWidth = 244, kValueAt = 88, kFirstEndsAt = 154;
     constexpr float kRow = 16, kVerdict = 22, kHeading = 22;
-    constexpr uint32_t kBack = 0x0C1016C8, kBackVerdict = 0xFFFFFF1C, kDivider = 0xFFFFFF30, kLabel = 0xC8D0DAFF;
+    constexpr uint32_t kBack = 0x0C1016C8, kOnVerdict = 0x0C1016FF, kDivider = 0xFFFFFF30, kLabel = 0xC8D0DAFF;
     const Window& window = gameWindow();
     const auto rect = [&](float x, float y, float w, float h, uint32_t rgba) {
         drawRect(x / window.width, y / window.height, w / window.width, h / window.height, rgba);
@@ -94,18 +94,20 @@ void drawPanel(const std::vector<panel::Row>& rows) {
     float height = kPad;
     for (const panel::Row& row : rows)
         height += row.kind == panel::Row::Verdict ? kVerdict + 4 : row.kind == panel::Row::Heading ? kHeading : kRow;
-    rect(kMargin, kMargin, kWidth, height, kBack);
+    const float edge = kMargin + static_cast<float>(column) * (kWidth + kMargin / 2);
+    rect(edge, kMargin, kWidth, height, kBack);
 
-    const float left = kMargin + kPad;
+    const float left = edge + kPad, right = edge + kWidth - kPad;
+    const auto textUntil = [&](const std::string& s, float x, float y, uint32_t rgba) {
+        drawText(s.c_str(), x / window.width, y / window.height, kFont / window.height, rgba, 2);
+    };
     float y = kMargin;
     for (const panel::Row& row : rows) {
         switch (row.kind) {
             case panel::Row::Verdict:
-                rect(kMargin, y, kWidth, kVerdict, kBackVerdict);
-                rect(kMargin, y, 3, kVerdict, row.colour);
-                text(row.label, left, y + 4, row.colour);
-                drawText("Wait Your Turn", (kMargin + kWidth - kPad) / window.width, (y + 4) / window.height,
-                         kFont / window.height, panel::kGrey, 2);
+                rect(edge, y, kWidth, kVerdict, row.colour);
+                text(row.label, left, y + 4, kOnVerdict);
+                textUntil("Wait Your Turn", right, y + 4, kOnVerdict);
                 y += kVerdict + 4;
                 break;
             case panel::Row::Heading:
@@ -115,6 +117,12 @@ void drawPanel(const std::vector<panel::Row>& rows) {
                 break;
             case panel::Row::Note:
                 text(row.label, left, y, row.colour);
+                y += kRow;
+                break;
+            case panel::Row::Columns:
+                text(row.label, left, y, kLabel);
+                textUntil(row.value, left + kFirstEndsAt, y, row.colour);
+                textUntil(row.second, right, y, row.colour);
                 y += kRow;
                 break;
             case panel::Row::Pair:
@@ -170,6 +178,10 @@ void drawCrossing(const game::Crossing& crossing, bool closed) {
     if (crossing.node(&at)) {
         path(guides::ring(at, 2.0f), kLine, colour);
         label({at.x, at.y, at.z + 1.0f}, "crossing road mark", colour);
+    }
+    if (crossing.bridge(&at)) {
+        path(guides::ring(at, 2.0f), kLine, colour);
+        label({at.x, at.y, at.z + 1.0f}, "drawbridge road mark", colour);
     }
 }
 

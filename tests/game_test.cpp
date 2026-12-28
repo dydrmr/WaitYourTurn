@@ -26,6 +26,9 @@ static int g_cutShort;
 struct Way { float x, y, heading; };
 struct Crossroads { float x, y; std::vector<Way> ways; };
 static std::vector<Crossroads> g_roads;  // when there are any, the junctions are these
+static bool g_roadClosed, g_wrongBit;  // g_wrongBit: each node has the other kind's closing flag
+static float g_bridgeY = 9999, g_armY = 7;  // the drawbridge's road node, how far ahead the arm is
+static uint64_t g_armModel = 0x542481A9CAEF9406;
 static float g_gateY = 9999, g_nodeY = 9999, g_armUp = 9999;  // the gate, the crossing's road node, how high above the car's middle the arm is
 static int g_flagsAt = 0x18;  // where the game reads the wanted flags
 static bool g_train, g_meHeld, g_anywhere;  // anywhere: a junction may be asked for at a stop mark too
@@ -34,10 +37,19 @@ static float g_stopX = 0, g_stopY = 9999, g_middleY = 9999;  // the road node ma
 static bool g_canNear = true;  // whether ViceHook can search by radius
 static int g_calls, g_wholeLists;
 
-uint64_t VirtualQuery(const void* a, MEMORY_BASIC_INFORMATION* i, uint64_t) {
+static ULONGLONG g_tick = 5000;
+ULONGLONG GetTickCount64() { return g_tick; }
+SIZE_T VirtualQuery(const void* a, MEMORY_BASIC_INFORMATION* i, SIZE_T) {
+    CHECK(a == g_array.data());
+    i->RegionSize = 3 * 1024 * 1024;
+    return sizeof(*i);
+}
+HANDLE GetCurrentProcess() { return nullptr; }
+int ReadProcessMemory(HANDLE, const void* a, void* out, SIZE_T size, SIZE_T* done) {
     const uint64_t at = reinterpret_cast<uint64_t>(a), base = reinterpret_cast<uint64_t>(g_array.data());
-    const bool ok = at >= base && at < base + g_array.size() * 8;
-    *i = {const_cast<void*>(a), ok ? base + g_array.size() * 8 - at : 4096, MEM_COMMIT, DWORD(ok ? 4 : PAGE_NOACCESS)};
+    if (at < base || at + size > base + g_array.size() * 8) return 0;
+    std::memcpy(out, a, size);
+    *done = size;
     return 1;
 }
 static int worldGetNear(int kind, const Vector3* pos, float radius, Entity* out, int cap) {  // knows the even ones, nearest first
@@ -109,26 +121,27 @@ uint64_t* nativeCall() {
             if (g_args[3] == 0x542481A9CAEF9406 && g_gateY < 9999) { g_ret[0] = 900; g_ret[1] = 9; g_cars[900] = {4, g_gateY, 0, 0, false, false}; } break;
         case 0x079672557DDCDDD8: { CHECK(g_args.size() == 1); CHECK(g_args[0] % 16 == 0);
             uint64_t want; std::memcpy(&want, reinterpret_cast<char*>(g_args[0]) + g_flagsAt, 8);
-            g_ret[0] = want == 0 ? 0x10002 : want == 1ull << 34 && g_nodeY < 9999 ? 0x20002 : 0xFFFFFFFF;
+            g_ret[0] = want == 0 ? 0x10002 : want == 1ull << 34 && g_nodeY < 9999 ? 0x20002 : want == 1ull << 37 && g_bridgeY < 9999 ? 0x20003 : 0xFFFFFFFF;
             float ask[5]; std::memcpy(ask, reinterpret_cast<char*>(g_args[0]), 20);
             if (want == 1ull << 29 && std::hypot(g_stopX - ask[0], g_stopY - ask[1]) < ask[4]) g_ret[0] = 0x30002;
             float best = ask[4];
             if (want == 1ull << 29) for (size_t i = 0; i < g_marksAt.size(); ++i) { const float d = std::hypot(g_marksAt[i].first - ask[0], g_marksAt[i].second - ask[1]); if (d < best) { best = d; g_ret[0] = uint32_t(0x50000 + i); } }
             if (want == 1ull << 4 && std::hypot(ask[0], g_middleY - ask[1]) < ask[4]) g_ret[0] = 0x40002;
             break; }
+        case 0x6A8C223DC7097FB8: CHECK(g_args.size() == 2); CHECK(g_args[0] == 0x20003 || g_args[0] == 0x20002); CHECK(g_args[1] < 25); g_ret[0] = g_roadClosed && g_args[1] == ((g_args[0] == 0x20002) != g_wrongBit ? 18 : 21); break;
         case 0x0B0F4C34A7D65FD5: g_ret[0] = 1; break;
         case 0xDB211E0471728D00: CHECK(g_args[0] >= 0x20002); CHECK(g_args[1] % 16 == 0);
-            reinterpret_cast<float*>(g_args[1])[1] = g_args[0] == 0x20002 ? g_nodeY : g_args[0] == 0x30002 ? g_stopY : g_middleY;
+            reinterpret_cast<float*>(g_args[1])[1] = g_args[0] == 0x20002 ? g_nodeY : g_args[0] == 0x20003 ? g_bridgeY : g_args[0] == 0x30002 ? g_stopY : g_middleY;
             if (g_args[0] == 0x30002) reinterpret_cast<float*>(g_args[1])[0] = g_stopX;
             if (g_args[0] >= 0x50000) { reinterpret_cast<float*>(g_args[1])[0] = g_marksAt[g_args[0] - 0x50000].first; reinterpret_cast<float*>(g_args[1])[1] = g_marksAt[g_args[0] - 0x50000].second; }
             break;
-        case 0x6DEF2C9A2589560C: g_ret[0] = g_args[0] == 900 ? 0x542481A9CAEF9406 : g_args[0] == 7 && g_train ? 77 : 5; break;
+        case 0x6DEF2C9A2589560C: g_ret[0] = g_args[0] == 900 ? g_armModel : g_args[0] == 7 && g_train ? 77 : 5; break;
         case 0x3E120E8B03F73707: g_ret[0] = g_args[0] == 77; break;
         case 0x5CE1AA79C886F927: CHECK(g_args.size() == 8); CHECK(g_args[5] == 100);  // a ray: remembered by its height
-            CHECK(std::fabs(real(g_args[2] >> 32) - 16) < 0.01f); g_ret[0] = 1000 + uint32_t(std::lround(real(g_args[1]) * 1000)); break;
+            CHECK(std::fabs(real(g_args[2] >> 32) - 25) < 0.01f); g_ret[0] = 1000 + uint32_t(std::lround(real(g_args[1]) * 1000)); break;
         case 0xAEF704E212175383: { CHECK(g_args.size() == 6); CHECK(g_args[4] % 16 == 0); g_ret[0] = 2;
             const float up = (float(g_args[0]) - 1000) / 1000;
-            if (std::fabs(up - g_armUp) < 0.05f) { *reinterpret_cast<uint64_t*>(g_args[1]) = 1; reinterpret_cast<float*>(g_args[2])[1] = 7;
+            if (std::fabs(up - g_armUp) < 0.05f) { *reinterpret_cast<uint64_t*>(g_args[1]) = 1; reinterpret_cast<float*>(g_args[2])[1] = g_armY;
                 reinterpret_cast<uint64_t*>(g_args[4])[0] = 900; reinterpret_cast<uint64_t*>(g_args[4])[1] = 9; } break; }
         default: if (car && g_args.size() == 3 && real(g_args[2]) == 0) { put(0, car->x); put(1, car->y); }  // coords
     }
@@ -167,7 +180,10 @@ int main() {
         check(2100, 5, false);  // the light says red already
         for (; frame < 2800; frame += 10) traffic.read(p, 10, true, frame);
         CHECK(traffic.read(p, 10, true, 2800).size() == 2);  // range
-        CHECK(traffic.wholeList() == !canNear); CHECK((g_wholeLists == 0) == canNear);
+        CHECK(game::listed().game == int(g_array[2])); CHECK(game::listed().hook > 0); CHECK(game::scanMemory() == 3);
+        CHECK(traffic.wholeList() == !canNear); CHECK(g_wholeLists == (canNear ? 0 : 1));
+        g_tick += 999; traffic.read(p, 55, true, 4000); CHECK(g_wholeLists == (canNear ? 0 : 1));  // asked at most once a second
+        g_tick += 1; traffic.read(p, 55, true, 5000); CHECK(g_wholeLists == (canNear ? 0 : 2));
         g_canNear = true;
     }
     {   // Positions are read ten times a second, and go on with the car's speed in between.
@@ -244,6 +260,34 @@ int main() {
         CHECK(!crossing.read(p, false, 600));
         g_train = true; crossing.read(p, true, 1600); CHECK(crossing.describe().find("train none") != std::string::npos); crossing.readExtras(p, 1600); CHECK(crossing.describe().find("train 90 m") != std::string::npos);
         g_gateY = g_armUp = 9999; g_train = false; g_cars.erase(900);
+    }
+    {   // A drawbridge: closed by any of its gates, further off than a crossing's, or by its mark while the game holds the car.
+        g_flagsAt = 0x18; g_armUp = 0.6f; g_cars[900] = {4, 8, 0, 0, false, false};
+        const auto closed = [&](uint64_t model, float armY) {
+            g_armModel = model; g_armY = armY; game::Crossing c; c.read(p, true, 0); const bool is = c.read(p, true, 200);
+            CHECK(is == c.seen().gateDown); CHECK(c.seen().atBridge == (is && model != 0x542481A9CAEF9406)); return is;
+        };
+        for (const uint64_t gate : {0x7D893C06583C94EAull, 0x913C7345011FF3BFull, 0xE841789F4AE6D65Cull, 0x4A791538CEDCC2E5ull})
+            { CHECK(closed(gate, 9)); CHECK(closed(gate, 22)); }
+        CHECK(closed(0x542481A9CAEF9406, 15)); CHECK(!closed(0x542481A9CAEF9406, 20)); CHECK(!closed(5, 9));
+        g_armModel = 0x7D893C06583C94EA; g_armY = 9;
+        game::Crossing c; c.read(p, true, 0); CHECK(c.read(p, true, 200)); CHECK(c.describe().find("BRIDGE GATE DOWN 9 m") != std::string::npos);
+        g_armUp = 9999; CHECK(!c.read(p, true, 400)); CHECK(c.seen().atBridge); CHECK(!c.read(p, false, 600)); CHECK(!c.seen().atBridge);
+        g_bridgeY = 12; guides::Point at; CHECK(!c.read(p, true, 1200)); CHECK(c.bridge(&at)); CHECK(at.y == 12); CHECK(!c.node(&at));  // open: changes nothing
+        g_meHeld = true; CHECK(c.read(p, true, 1400)); CHECK(c.seen().atBridge); CHECK(!c.seen().gateDown);
+        g_meHeld = false; CHECK(!c.read(p, true, 1600));
+        // The game closes the road before the gate comes down. It only counts while standing, and near the mark.
+        g_roadClosed = true; CHECK(c.read(p, true, 2100)); CHECK(c.seen().atBridge); CHECK(!std::strcmp(c.seen().closedBy, "by the road")); CHECK(c.describe().find("bridge mark 12 m CLOSED") != std::string::npos);
+        CHECK(!c.read(p, false, 2700)); CHECK(c.seen().bridgeClosed); CHECK(!c.seen().roadClosed); g_bridgeY = 40; CHECK(!c.read(p, true, 3300)); CHECK(!c.seen().bridgeClosed); g_bridgeY = 12; CHECK(c.read(p, true, 3900));
+        g_roadClosed = false; CHECK(!c.read(p, true, 4500));
+        // The same at a railroad crossing.
+        g_bridgeY = 9999; g_nodeY = 12; game::Crossing r; CHECK(!r.read(p, true, 0)); r.readExtras(p, 0); CHECK(r.describe().find("road mark 12 m, flags 0,") != std::string::npos);
+        g_roadClosed = true; CHECK(r.read(p, true, 500)); r.readExtras(p, 500); CHECK(r.seen().roadClosed); CHECK(!r.seen().bridgeClosed); CHECK(!r.seen().atBridge); CHECK(!std::strcmp(r.seen().closedBy, "by the road"));
+        CHECK(r.describe().find("road mark 12 m CLOSED, flags 40000,") != std::string::npos); CHECK(!r.read(p, false, 1000)); g_roadClosed = false; CHECK(!r.read(p, true, 1500));
+        g_roadClosed = g_wrongBit = true; CHECK(!r.read(p, true, 4500)); g_nodeY = 9999; g_bridgeY = 12; CHECK(!r.read(p, true, 7500)); g_roadClosed = g_wrongBit = false;
+        // The post of a gate that is up is no arm across the lane.
+        g_armUp = 0.6f; g_cars[900] = {0.5f, 9, 0, 0, false, false}; CHECK(!closed(0x7D893C06583C94EA, 9)); CHECK(closed(0x7D893C06583C94EA, 11));
+        g_armUp = 9999; g_bridgeY = 9999; g_armY = 7; g_armModel = 0x542481A9CAEF9406; g_cars.erase(900);
     }
     {   // Closed without a gate: the game holds the player's car near a crossing, or a train is close to a marked one.
         g_flagsAt = 0x18; g_train = true;

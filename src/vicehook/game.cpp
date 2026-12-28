@@ -7,6 +7,7 @@
 #include <iterator>
 #include <utility>
 
+#include "../core/cost.h"
 #include "natives.h"
 
 namespace game {
@@ -15,6 +16,7 @@ namespace {
 constexpr uint32_t kRefreshMs = 333;
 constexpr uint32_t kSpreadMs = 250;   // a list's cars are looked at over this long
 constexpr uint32_t kLocateMs = 100;
+constexpr uint32_t kWholeListMs = 1000;
 constexpr int kMostCalls = 80;        // to the game in one frame for looking at cars, about eight near ones
 constexpr float kNearSlack = 5.0f;    // the search by radius counts the height too, the checks after it don't
 constexpr size_t kHornsAFrame = 3;
@@ -47,15 +49,27 @@ constexpr float kSameDirection = 0.6f;
 // The crossing. The gate models' names are in Kerosene's list of objects, and a model's key is the low half of the
 // MurmurHash3 x64_128 of its name. The node search is from the notes of rage.tools and VISE.
 constexpr uint64_t kGateModels[] = {0xF4E2F709C3C8A837ull, 0x542481A9CAEF9406ull, 0xBDD70A07B5CBEAAFull};  // prop_am_barrier_train_01a, b, c
+// A drawbridge's gates are of other models. In the game the first one was hit 9 m ahead. The first four are in Kerosene's
+// list; 01a_l and 01c_l aren't, but the others come in pairs.
+constexpr uint64_t kBridgeGateModels[] = {0x7D893C06583C94EAull, 0x913C7345011FF3BFull, 0xE841789F4AE6D65Cull, 0x4A791538CEDCC2E5ull,
+                                          0xB2A8CF3979A35C15ull, 0x57190221094D24CFull};  // prop_am_barrier_bridge_01a_r, b_l, b_r, c_r, a_l, c_l
 constexpr uint64_t kClosestObject = 0xB6C9BC961EBC05DDull;   // (coords, radius, model key, bool, bool, bool) -> object
 constexpr uint64_t kFindNode = 0x079672557DDCDDD8ull;        // (struct*) -> node id
 constexpr uint64_t kNodeValid = 0x0B0F4C34A7D65FD5ull;       // (id) -> bool
 constexpr uint64_t kNodePosition = 0xDB211E0471728D00ull;    // (id, 16-byte aligned coords*)
+constexpr uint64_t kNodeHasFlag = 0x6A8C223DC7097FB8ull;     // (id, bit below 25) -> bool
 constexpr uint64_t kModelOf = 0x6DEF2C9A2589560Cull;         // (entity) -> model key
 constexpr uint64_t kIsTrain = 0x3E120E8B03F73707ull;         // (model key) -> bool
 constexpr uint64_t kRay = 0x5CE1AA79C886F927ull;             // (from, to, flags, ignored entity, options) -> handle
 constexpr uint64_t kRayResult = 0xAEF704E212175383ull;       // (handle, hit*, end*, normal*, entity*, bool) -> 2 when done
-constexpr int kNodeWater = 3, kNodeJunction = 4, kNodeStop = 29, kNodeRailwayCrossing = 34;  // bits of the game's ePathNodeFlags
+constexpr int kNodeWater = 3, kNodeJunction = 4, kNodeStop = 29, kNodeRailwayCrossing = 34, kNodeDrawbridge = 37;  // bits of the game's ePathNodeFlags
+// Set on the road nodes of a drawbridge or a railroad crossing while it is closed to cars. Neither has a name in the notes.
+// Drawbridge: in the log of one opening (2026-12-28) it came 15 s before the gate was down, and went as the gate went up;
+// bit 12 did the same. Railroad crossing: in the log of one train (2026-12-28) it came 3.6 s before the gate was seen down,
+// and went 2 s after the gate was last seen. While open none has it, in the public road data (12 crossings).
+constexpr int kNodeBridgeClosed = 21, kNodeCrossingClosed = 18;
+// Nearer than this to its foot, a ray has hit the gate's post, which also stands there while the gate is up.
+constexpr float kGatePost = 1.2f;
 constexpr uint32_t kCrossingMs = 500, kRayMs = 200, kTrainMs = 500;
 constexpr float kTrainClose = 60.0f, kTrainAround = 150.0f, kTrainHeight = 10.0f;
 constexpr float kCrossingAhead = 25.0f, kCrossingSide = 12.0f, kCrossingHeight = 4.0f;
@@ -69,7 +83,8 @@ constexpr int kMarksAFrame = 4;
 constexpr uint32_t kMarkAgainMs = 20000, kDirectionAgainMs = 2000;  // the road or a junction may not have been loaded
 constexpr float kJunctionsAround = 12.0f;
 constexpr float kSignToEntrance = 15.0f, kSignAtEntrance = 6.0f, kSignToJunction = 24.0f, kJunctionSide = 10.0f, kPastSign = 1.0f;
-constexpr float kRayLength = 16.0f;  // from the middle of the player's car
+// From the middle of the player's car. At a drawbridge the line to stop at is further from the gate than at a crossing.
+constexpr float kRayLength = 25.0f, kTrainGateReach = 16.0f;
 constexpr int kRays = 8;
 constexpr float kLowestRay = 0.0f, kRayStep = 0.15f;  // above the middle of the car, so about 0.45 to 1.5 m above the road
 
@@ -103,53 +118,69 @@ world::Pose poseOf(Entity e, const Vector3& at) {
 }
 world::Pose poseOf(Entity e) { return poseOf(e, ENTITY::GET_ENTITY_COORDS(e, FALSE)); }
 
-// Whether [address, address + size) can be read without a crash.
-bool readable(uint64_t address, uint64_t size) {
-    const uint64_t end = address + size;
-    while (address < end) {
-        MEMORY_BASIC_INFORMATION info{};
-        if (!VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info))) return false;
-        if (info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
-        address = reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize;
-    }
-    return true;
+// Copies from the game's memory, FALSE instead of a crash when it can't be read. Not checked with VirtualQuery: that goes
+// through the whole region the address is in, which in the game's heap can take milliseconds (10 ms for 1 GB in use,
+// by ViceHook's measurements).
+bool copyFrom(uint64_t address, void* out, size_t size) {
+    SIZE_T done = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), out, size, &done) && done == size;
 }
+
+// For the debug panel: how long the lists were, and where the game's is.
+Lists g_lists;
+uint64_t g_gameListAt;
 
 // The game's own list of the vehicles around a ped. The native doesn't fill the buffer it is given: it puts a pointer
 // to the game's array there. The array has its count in cell 2 and 16-byte references from cell 5 on (the layout the
 // Kerosene mods read in game). Nothing is added when it doesn't look like that.
 void nearbyVehicles(Ped ped, std::vector<Entity>& out) {
+    const cost::Timer timer(cost::Part::GameList);
     alignas(16) uint64_t buffer[8] = {};
     PED::GET_PED_NEARBY_VEHICLES(ped, reinterpret_cast<Any>(buffer));
     const uint64_t array = buffer[0];
-    if (array < 0x10000 || (array & 7) || !readable(array, 5 * 8)) return;
-    const uint64_t* cells = reinterpret_cast<const uint64_t*>(array);
-    const uint64_t count = cells[2];
-    if (count > kMaxNearby || !readable(array + 5 * 8, count * 16)) return;
+    if (array < 0x10000 || (array & 7)) return;
+    uint64_t head[5];
+    g_lists.game = 0;
+    if (!copyFrom(array, head, sizeof(head))) return;
+    g_gameListAt = array;
+    const uint64_t count = head[2];
+    static uint64_t cells[kMaxNearby * 2];
+    if (count == 0 || count > kMaxNearby || !copyFrom(array + sizeof(head), cells, static_cast<size_t>(count) * 16)) return;
+    g_lists.game = static_cast<int>(count);
     for (uint64_t i = 0; i < count; ++i) {
         Entity e;
-        e.a = cells[5 + i * 2];
-        e.b = cells[6 + i * 2];
+        e.a = cells[i * 2];
+        e.b = cells[i * 2 + 1];
         if (e.valid()) out.push_back(e);
     }
 }
 
 // ViceHook's list of the vehicles in the game: it goes further back, but lacks some traffic. Looked up, so that the plugin
-// also loads in an older ViceHook. From 0.14.0's main.h, as is the 1.
+// also loads in an older ViceHook. From 0.14.0's main.h, as is the 1. Only used with a ViceHook before 0.32.0, where one
+// call can take milliseconds, so it is asked at most once a second and the last list is used in between.
 void worldVehicles(std::vector<Entity>& out) {
+    const cost::Timer timer(cost::Part::HookList);
     using WorldGetAll = int (*)(int kind, Entity* out, int cap);
     static const auto list = reinterpret_cast<WorldGetAll>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), "worldGetAll")));
     if (!list) return;
     constexpr int kMost = 512;
     static Entity all[kMost];
-    const int count = std::min(list(1, all, kMost), kMost);
+    static int count = 0;
+    static ULONGLONG askedAt = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (askedAt == 0 || now - askedAt >= kWholeListMs) {
+        count = std::min(list(1, all, kMost), kMost);
+        askedAt = now;
+    }
+    g_lists.hook = std::max(count, 0);
     for (int i = 0; i < count; ++i)
         if (all[i].valid()) out.push_back(all[i]);
 }
 
 // The same list, but only what is within `radius`, nearest first. FALSE when it can't be had: it came with ViceHook 0.32.0.
 bool worldVehiclesNear(const world::Pose& middle, float radius, std::vector<Entity>& out) {
+    const cost::Timer timer(cost::Part::HookList);
     using WorldGetNear = int (*)(int kind, const Vector3* pos, float radius, Entity* out, int cap);
     static const auto list = reinterpret_cast<WorldGetNear>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), "worldGetNear")));
@@ -162,6 +193,7 @@ bool worldVehiclesNear(const world::Pose& middle, float radius, std::vector<Enti
     static Entity near_[kMost];  // near is a Windows macro
     const int count = std::min(list(1, &at, radius, near_, kMost), kMost);
     if (count < 0) return false;
+    g_lists.hook = count;
     for (int i = 0; i < count; ++i)
         if (near_[i].valid()) out.push_back(near_[i]);
     return true;
@@ -203,9 +235,18 @@ std::string missingNatives() {
     return missing;
 }
 
+Lists listed() { return g_lists; }
+
+double scanMemory() {
+    MEMORY_BASIC_INFORMATION info{};
+    if (g_gameListAt == 0 || !VirtualQuery(reinterpret_cast<const void*>(g_gameListAt), &info, sizeof(info))) return -1;
+    return static_cast<double>(info.RegionSize) / (1024 * 1024);
+}
+
 uint32_t timeMs() { return static_cast<uint32_t>(MISC::GET_GAME_TIMER()); }
 
 world::Player readPlayer() {
+    const cost::Timer timer(cost::Part::Player);
     world::Player player;
     const Ped me = PLAYER::PLAYER_PED_ID();
     if (!me.valid()) return player;
@@ -294,6 +335,7 @@ int Traffic::check(const world::Id& id, const world::Pose& player, float range, 
 }
 
 const std::vector<world::Car>& Traffic::read(const world::Player& player, float range, bool askAtRed, uint32_t nowMs) {
+    const cost::Timer timer(cost::Part::Cars);
     const float seconds = static_cast<float>(nowMs - movedAt_) / 1000;
     movedAt_ = nowMs;
     for (world::Car& car : cars_) {
@@ -370,6 +412,7 @@ bool Junction::lookUp(const world::Pose& player, float ahead) {
 }
 
 scene::Light Junction::read(const world::Player& player, uint32_t nowMs) {
+    const cost::Timer timer(cost::Part::Light);
     if (!fresh_ || nowMs - readAt_ >= kLightMs) {
         // On the far side of a narrow junction the nearest entrance can be the oncoming one: look again, nearer.
         if (!lookUp(player.pose, kLookAhead)) lookUp(player.pose, 0);
@@ -515,21 +558,25 @@ Crossing::Place Crossing::findGate(const world::Pose& player) const {
     return best;
 }
 
-Crossing::Place Crossing::findNode(const world::Pose& player) {
+Crossing::Place Crossing::findNode(const world::Pose& player, int flag, int closedFlag) {
+    const cost::Timer timer(cost::Part::RoadMarks);
     Place place;
     if (!knowLayout(player, layout_)) return place;
     const Vector3 middle = vectorOf(player.x + player.forwardX * kCrossingAhead / 2,
                                     player.y + player.forwardY * kCrossingAhead / 2, player.z);
-    const int id = nodeWith(middle, kCrossingAhead / 2 + 3, kNodeRailwayCrossing, layout_);
+    const int id = nodeWith(middle, kCrossingAhead / 2 + 3, flag, layout_);
     if (id == -1) return place;
     place.at = nodeAt(id);
     place.found = inFront(player, place.at, &place.ahead);
+    place.id = id;
+    place.closed = place.found && nativeExists(kNodeHasFlag) && vh::invoke<bool>(kNodeHasFlag, id, closedFlag);
     return place;
 }
 
 // Level with the road, at eight heights, and halfway between those every other time: the gate's arm is thin.
 void Crossing::castRays(const world::Player& player) {
-    down_ = false;
+    const cost::Timer timer(cost::Part::GateRays);
+    down_ = bridgeGate_ = false;
     hitAt_ = -1;
     hitModel_ = 0;
     if (!nativeExists(kRay) || !nativeExists(kRayResult) || !nativeExists(kModelOf)) return;
@@ -552,8 +599,14 @@ void Crossing::castRays(const world::Player& player) {
         if (state != 2) return;
         if (static_cast<uint32_t>(hit[0]) == 0 || !entity[0].valid()) continue;
         const uint64_t model = vh::invoke<uint64_t>(kModelOf, entity[0]);
-        down_ = std::find(std::begin(kGateModels), std::end(kGateModels), model) != std::end(kGateModels);
         const float distance = std::hypot(at[0] - from.x, at[1] - from.y);
+        const auto isOneOf = [model](const auto& models) { return std::find(std::begin(models), std::end(models), model) != std::end(models); };
+        bridgeGate_ = isOneOf(kBridgeGateModels);
+        if (bridgeGate_) {
+            const Vector3 foot = ENTITY::GET_ENTITY_COORDS(entity[0], FALSE);
+            bridgeGate_ = std::hypot(at[0] - foot.x, at[1] - foot.y) > kGatePost;
+        }
+        down_ = bridgeGate_ || (isOneOf(kGateModels) && distance < kTrainGateReach);
         if (down_ || hitAt_ < 0 || distance < hitAt_) {
             hitAt_ = distance;
             hitModel_ = model;
@@ -564,6 +617,7 @@ void Crossing::castRays(const world::Player& player) {
 // The nearest car of a train, on this level.
 void Crossing::findTrain(const world::Pose& player, uint32_t nowMs) {
     if (trainRead_ && nowMs - trainAt_ < kTrainMs) return;
+    const cost::Timer timer(cost::Part::Trains);
     trainRead_ = true;
     trainAt_ = nowMs;
     train_ = -1;
@@ -591,18 +645,20 @@ void Crossing::findTrain(const world::Pose& player, uint32_t nowMs) {
 
 const char* Crossing::closedBy() const {
     if (down_) return "by the gate";
-    if (heldByGame_ && (node_.found || (train_ >= 0 && train_ < kTrainAround))) return "by the game";
+    if (node_.closed || bridge_.closed) return "by the road";
+    if (heldByGame_ && (node_.found || bridge_.found || (train_ >= 0 && train_ < kTrainAround))) return "by the game";
     if (node_.found && train_ >= 0 && train_ < kTrainClose) return "by a train";
     return nullptr;
 }
 
 bool Crossing::read(const world::Player& player, bool standing, uint32_t nowMs) {
     if (!fresh_ || nowMs - foundAt_ >= kCrossingMs) {
-        node_ = findNode(player.pose);
+        node_ = findNode(player.pose, kNodeRailwayCrossing, kNodeCrossingClosed);
+        bridge_ = findNode(player.pose, kNodeDrawbridge, kNodeBridgeClosed);
         foundAt_ = nowMs;
     }
     if (!standing) {
-        down_ = heldByGame_ = false;
+        down_ = bridgeGate_ = heldByGame_ = atBridge_ = false;
         hitAt_ = -1;
         hitModel_ = 0;
     } else if (!fresh_ || nowMs - rayAt_ >= kRayMs) {
@@ -615,12 +671,17 @@ bool Crossing::read(const world::Player& player, bool standing, uint32_t nowMs) 
     fresh_ = true;
     if (!standing) return false;
     if (node_.found || heldByGame_) findTrain(player.pose, nowMs);
-    return closedBy() != nullptr;
+    if (closedBy() == nullptr) return false;
+    atBridge_ = bridgeGate_ || (!down_ && !node_.closed && (bridge_.closed || (!node_.found && bridge_.found)));  // kept while single looks miss the gate
+    return true;
 }
 
 void Crossing::readExtras(const world::Player& player, uint32_t nowMs) {
     if (!extras_ || nowMs - gateAt_ >= kCrossingMs) {
         gate_ = findGate(player.pose);
+        flags_ = 0;
+        if (node_.found && nativeExists(kNodeHasFlag))
+            for (int bit = 0; bit < 25; ++bit) flags_ |= static_cast<uint32_t>(vh::invoke<bool>(kNodeHasFlag, node_.id, bit)) << bit;
         gateAt_ = nowMs;
     }
     extras_ = true;
@@ -628,18 +689,20 @@ void Crossing::readExtras(const world::Player& player, uint32_t nowMs) {
 }
 
 std::string Crossing::describe() const {
-    char gate[24] = "none", node[24] = "none", hit[48] = "nothing", train[24] = "none";
+    char gate[24] = "none", node[48] = "none", bridge[24] = "none", hit[48] = "nothing", train[24] = "none";
     if (gate_.found) std::snprintf(gate, sizeof(gate), "%.0f m", gate_.ahead);
-    if (node_.found) std::snprintf(node, sizeof(node), "%.0f m", node_.ahead);
+    if (node_.found)
+        std::snprintf(node, sizeof(node), "%.0f m%s, flags %X", node_.ahead, node_.closed ? " CLOSED" : "", flags_);
+    if (bridge_.found) std::snprintf(bridge, sizeof(bridge), "%.0f m%s", bridge_.ahead, bridge_.closed ? " CLOSED" : "");
     if (layout_ == 0) std::snprintf(node, sizeof(node), "can't search");
     if (down_)
-        std::snprintf(hit, sizeof(hit), "GATE DOWN %.0f m", hitAt_);
+        std::snprintf(hit, sizeof(hit), "%s DOWN %.0f m", bridgeGate_ ? "BRIDGE GATE" : "GATE", hitAt_);
     else if (hitAt_ >= 0)
         std::snprintf(hit, sizeof(hit), "%016llX %.0f m", static_cast<unsigned long long>(hitModel_), hitAt_);
     if (train_ >= 0) std::snprintf(train, sizeof(train), "%.0f m", train_);
-    char text[224];
-    std::snprintf(text, sizeof(text), "crossing: gate %s, road mark %s, in the way: %s, train %s, game says you're %s", gate,
-                  node, hit, train, heldByGame_ ? "held at a light" : "not held");
+    char text[256];
+    std::snprintf(text, sizeof(text), "crossing: gate %s, road mark %s, bridge mark %s, in the way: %s, train %s, game says you're %s", gate,
+                  node, bridge, hit, train, heldByGame_ ? "held at a light" : "not held");
     return text;
 }
 
@@ -648,6 +711,10 @@ panel::Crossing Crossing::seen() const {
     c.canSearch = layout_ != 0;
     if (gate_.found) c.gate = gate_.ahead;
     if (node_.found) c.roadMark = node_.ahead;
+    if (bridge_.found) c.bridgeMark = bridge_.ahead;
+    c.roadClosed = node_.closed;
+    c.bridgeClosed = bridge_.closed;
+    c.atBridge = atBridge_;
     c.inTheWay = hitAt_;
     c.model = hitModel_;
     c.gateDown = down_;
@@ -667,6 +734,11 @@ bool Crossing::node(guides::Point* out) const {
     return node_.found;
 }
 
+bool Crossing::bridge(guides::Point* out) const {
+    if (bridge_.found) *out = bridge_.at;
+    return bridge_.found;
+}
+
 void StopSign::clear() {
     const int layout = layout_;
     *this = {};
@@ -674,6 +746,7 @@ void StopSign::clear() {
 }
 
 bool StopSign::read(const world::Player& player, const Junction& junction, bool askEntrance, uint32_t nowMs) {
+    const cost::Timer timer(cost::Part::RoadMarks);
     if (fresh_ && nowMs - readAt_ < kStopSignMs) return here();
     clear();
     fresh_ = true;
@@ -844,6 +917,7 @@ bool Horns::isOff(const world::Id& id) const {
 }
 
 void Horns::apply(const std::vector<world::Id>& muted, uint32_t nowMs) {
+    const cost::Timer timer(cost::Part::Drivers);
     for (auto it = muted_.begin(); it != muted_.end();) {
         const bool stays = std::find(muted.begin(), muted.end(), it->id) != muted.end();
         if (!stays) {
@@ -879,6 +953,7 @@ void Horns::apply(const std::vector<world::Id>& muted, uint32_t nowMs) {
 bool StopForMe::available() { return nativeExists(kForceOthersToStop); }
 
 void StopForMe::set(bool on, uint32_t nowMs) {
+    const cost::Timer timer(cost::Part::Drivers);
     const Vehicle mine = on ? PED::GET_VEHICLE_PED_IS_USING(PLAYER::PLAYER_PED_ID(), FALSE) : Vehicle{};
     const Vehicle before = entityOf(marked_);
     if (before.valid() && !(before == mine)) {

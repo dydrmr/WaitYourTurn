@@ -15,6 +15,15 @@ namespace game {
 // Empty when every native needed is in this game build, else the missing ones' names.
 std::string missingNatives();
 
+// How many vehicles the game's and ViceHook's list had when they were last asked for, whatever they were asked for.
+struct Lists {
+    int game = 0, hook = 0;
+};
+Lists listed();
+// Only for the debug panel: the check of the game's memory that versions up to 1.1.0 made about six times a second, to see
+// what it takes on this PC. Gives how many MB it went through, negative before the game's list was read.
+double scanMemory();
+
 uint32_t timeMs();
 world::Player readPlayer();
 guides::Ground groundUnder(const world::Player& player);
@@ -71,10 +80,12 @@ private:
     bool lookUp(const world::Pose& player, float ahead);
 };
 
-// The railroad crossing ahead. It is closed when any of these says so:
+// The railroad crossing or drawbridge ahead. It is closed when any of these says so:
 // - rays along the lane hit the gate (works in the game, but not every crossing lowers one);
 // - the game counts the player's car as held at a light, near a crossing. In a log it did so from 2 s before the gate was
 //   down until 1 s after, and not while the crossing was open;
+// - a drawbridge has gates of its own, and a mark of its own on the road. While it is closed the game sets another mark
+//   there, well before the gate comes down. That is looked for at a railroad crossing as well. A bridge's traffic lights can't be read: they belong to no junction;
 // - a train is as near as it was in that log, and the crossing is marked on the road.
 // The bells can't be asked for. The debug view also shows the nearest object with the gate's model, never found so far.
 class Crossing {
@@ -90,15 +101,18 @@ public:
     // Where the gate and the marked road node are. FALSE without one.
     bool gate(guides::Point* out) const;
     bool node(guides::Point* out) const;
+    bool bridge(guides::Point* out) const;  // the road node marked as a drawbridge
 
 private:
     struct Place {
         bool found = false;
         guides::Point at;
         float ahead = 0;
+        int id = -1;          // the road node's
+        bool closed = false;  // the game has closed the road there
     };
     Place findGate(const world::Pose& player) const;
-    Place findNode(const world::Pose& player);
+    Place findNode(const world::Pose& player, int flag, int closedFlag);
     void castRays(const world::Player& player);
     void findTrain(const world::Pose& player, uint32_t nowMs);
     const char* closedBy() const;
@@ -106,8 +120,10 @@ private:
     bool fresh_ = false, extras_ = false, trainRead_ = false;
     uint32_t foundAt_ = 0, rayAt_ = 0, trainAt_ = 0, gateAt_ = 0;
     bool oddRays_ = false;
-    Place gate_, node_;
-    bool down_ = false;
+    Place gate_, node_, bridge_;
+    bool down_ = false, bridgeGate_ = false;  // a gate is down, and it is a drawbridge's
+    uint32_t flags_ = 0;  // the crossing's road node's, only for the log
+    bool atBridge_ = false;  // what was last seen closed here is a drawbridge
     float hitAt_ = -1;       // how far ahead the rays hit a thing, negative without one...
     uint64_t hitModel_ = 0;  // ...and its model
     struct Seen {

@@ -25,8 +25,9 @@ void drawStopMarks(const std::vector<game::StopMarks::Mark>& marks, const game::
 void drawQuiet(const guides::Ground& ground, const scene::Settings& settings, const std::vector<world::Car>& cars,
                const game::Horns& horns);
 
-// The panel in the top left corner of the screen, in 12 pixel text whatever the resolution.
-void drawPanel(const std::vector<panel::Row>& rows);
+// The panel in the top left corner of the screen, in 12 pixel text whatever the resolution. `column`: 1 is right
+// of 0.
+void drawPanel(const std::vector<panel::Row>& rows, int column);
 
 // A box around the player's car while other cars have to stop for it.
 void drawMarked(const world::Pose& player);

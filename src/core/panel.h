@@ -13,9 +13,11 @@ namespace panel {
 // Distances are in metres and negative when there is nothing.
 struct Crossing {
     bool canSearch = false;  // whether the road marks can be searched at all
-    float gate = -1, roadMark = -1, inTheWay = -1, train = -1;
+    float gate = -1, roadMark = -1, bridgeMark = -1, inTheWay = -1, train = -1;
     uint64_t model = 0;      // of the thing in the way
     bool gateDown = false;   // the thing in the way is the gate
+    bool roadClosed = false, bridgeClosed = false;  // the road is marked as closed at the crossing, at the drawbridge
+    bool atBridge = false;   // what is closed is a drawbridge
     const char* closedBy = nullptr;  // what tells that the crossing is closed, null when nothing does
     bool heldByGame = false; // the game counts the player's car as held at a light
 };
@@ -41,20 +43,32 @@ struct State {
     bool ignoringGreen = false;
     Crossing crossing;
     StopSign stopSign;
+};
+
+// For the second panel: what the mod costs, and what someone needs to know who only gets a screenshot of it.
+struct Performance {
     cost::Cost cost;
+    std::string mod, hook, game;     // versions
+    float hookAverage = -1, hookMost = -1;  // what ViceHook counts for this mod, the debug view included. Negative: unknown
+    int plugins = 0;                 // .asi files loaded, this one too
+    int gameCars = 0, hookCars = 0;  // how long the two lists were
+    bool wholeList = false;
+    double scanMs = -1, scanMb = 0;  // the memory check of older versions, negative before it was tried
 };
 
 constexpr uint32_t kGreen = 0x30E060FF, kAmber = 0xFFC020FF, kRed = 0xFF5A5AFF, kBlue = 0x6CBCFFFF, kPurple = 0xD9A6FFFF,
                    kOrange = 0xFFA04CFF, kWhite = 0xFFFFFFFF, kGrey = 0xA8B0BAFF;
 
 struct Row {
-    enum Kind { Verdict, Pair, Heading, Note } kind;
-    std::string label, value;  // only a Pair has a value
+    enum Kind { Verdict, Pair, Heading, Note, Columns } kind;
+    std::string label, value;  // only a Pair and Columns have a value
     uint32_t colour;           // of the value, or of the label when there is none
+    std::string second = {};   // the second column, only of Columns
 };
 
 // The verdict in a word or two, such as FIRST AT RED.
 const char* verdict(const scene::Findings& findings);
 std::vector<Row> rows(const State& state);
+std::vector<Row> rows(const Performance& performance);
 
 }  // namespace panel

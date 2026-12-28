@@ -1,7 +1,7 @@
-# Wait Your Turn 1.1.0
+# Wait Your Turn 1.2.0
 
 A small ViceHook plugin for GTA VI (build 1.0.2.1). When you stop at a red light, a stop sign, a closed railroad
-crossing or behind another car, the drivers behind you wait in line and keep quiet, instead of honking and trying to get
+crossing, a closed drawbridge or behind another car, the drivers behind you wait in line and keep quiet, instead of honking and trying to get
 round you.
 
 > [!IMPORTANT]
@@ -19,21 +19,25 @@ round you.
 
 To remove it, delete the file. In game, you can turn it off under ViceMenu > Plugins > Wait Your Turn.
 
-## New in 1.1.0
-- Stop signs: drivers wait behind you for up to 30 s.
-- Railroad crossings: they wait while the crossing is closed.
-- Less work per frame. If 1.0.0 stuttered for you while you stood still, try this version, with ViceHook 0.32.0 or newer.
-- The debug view has a new, easier to read panel, which also shows what the mod costs per frame.
+## New in 1.2.0
+- Drawbridges: drivers wait behind you while the bridge is closed, from when the game closes the road, which is well before
+  the gate comes down.
+- Railroad crossings: the mod notices earlier that a crossing closes, also before the gate comes down.
+- A check of the game's memory that could be slow on some PCs is gone. If an earlier version slowed your game down
+  while you stood still, this one should help. If it doesn't, see [Is the mod slow for you?](#is-the-mod-slow-for-you)
+- The debug view has a second panel, `PERFORMANCE`, which shows what each part of the mod costs. The first panel's title bar is filled
+  with the colour of the verdict.
 
 To update, replace `WaitYourTurn.asi` with the new one.
 
 ## What it does
-- When you have stopped at a red or amber light, at a stop sign, at a closed railroad crossing, or behind another car,
+- When you have stopped at a red or amber light, at a stop sign, at a closed railroad crossing or drawbridge, or behind another car,
   your car is marked with the game's own SET_VEHICLE_WILL_FORCE_OTHER_VEHICLES_TO_STOP. The drivers then wait behind you
   by themselves. What the mark does exactly isn't known; in the game, cars wait with it and go round without it.
 - Meanwhile the horns of the cars up to 50 m behind you are off and the people in them don't yell.
-- 2 s after the light has turned green, the crossing has opened or the car in front has gone, they can honk and yell
+- 2 s after the light has turned green, the crossing or bridge has opened or the car in front has gone, they can honk and yell
   again. After 5 s they may go round you. Both also run on when you have driven off by then.
+- A railroad crossing or drawbridge counts as closed from when the game closes the road, which is some time before the gate comes down.
 - At a stop sign nothing turns green, so they wait for up to 30 s from when you stop first in line. After that they
   may honk and go round you, even if you still stand there. The mod goes by the marks for stop
   signs in the game's road data. Some of those may be at a junction or driveway where you see no sign.
@@ -65,13 +69,18 @@ The mod never makes the file by itself, but a switch you change on the menu page
 | `DebugIgnoreGreenKey` | F3 | the key that switches that: F1 to F24, a letter, a digit, or none |
 
 ## The debug view
-- A panel in the top left corner. Its first line is the verdict, such as `FIRST AT RED`, `BLOCKED` or `CROSSING CLOSED`.
+- A panel in the top left corner. Its first line is the verdict, such as `FIRST AT RED`, `BLOCKED`, `CROSSING CLOSED` or `BRIDGE CLOSED`.
   Below it: the light, the car ahead, how many drivers the game holds at a red (in your lane and beside it), whether
   others are prevented from passing you, how many are kept quiet, how many cars are near, and what is known about a
-  stop sign and a railroad crossing ahead.
-- Its last part is what the mod costs in each frame, in milliseconds: the average of the last second and the most in one
-  frame in the last 10 s. `Mod` is what it costs with the debug view off, too. `Debug view` comes on top of that only
-  while the view is on. The time ViceHook and the graphics card take to paint the view isn't in it.
+  stop sign and a railroad crossing or drawbridge ahead.
+- A second panel beside it, `PERFORMANCE`: the versions, and what the mod costs in each frame, in milliseconds: the average of
+  the last second and the most in one frame in the last 10 s.
+  - `Mod` is what it costs with the debug view off, too, and the rows under it add up to it. `Debug view` comes on top
+    of that only while the view is on. The time ViceHook and the graphics card take to paint it isn't in it.
+  - `Both, by ViceHook` is ViceHook's own count, the one in ViceMenu > Mods. It averages a bit differently.
+  - `1.1.0's check` is how long a memory check takes on your PC that versions up to 1.1.0 made about six times a second. It is
+    tried once a minute, only while the debug view is on.
+  - `Measuring` is about how much of the mod's time the measuring itself takes.
 - `from full list` beside `Cars near`: this ViceHook can't search by radius (before 0.32.0), which costs more.
 - Green area: the lane ahead. Orange when a car is found in it. Faint while you drive.
 - Blue box: your car, while others must stop for you.
@@ -82,6 +91,13 @@ The mod never makes the file by itself, but a switch you change on the menu page
 
 `ViceHook.log` gets a line when this game build lacks something the mod needs. With the debug view on, it also gets what
 is found at stop signs and railroad crossings.
+
+### Is the mod slow for you?
+Turn on the debug view (ViceMenu > Plugins > Wait Your Turn), stop at a red light with cars around you, wait 10 seconds and
+take a screenshot with both panels in it. Please also say:
+- what you notice (stutter, or a lower frame rate), when it happens, and whether it is gone without the mod
+- your processor, and which other mods you use
+- the frame rate at the same place with the debug view off, and with the mod off
 
 ## Source
 - `src/core`: when you are held up and what follows from it (`scene`), debug shapes (`guides`); no game code

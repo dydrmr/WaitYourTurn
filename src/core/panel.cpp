@@ -30,29 +30,6 @@ Row lightRow(const State& s) {
     return {Row::Pair, "Light", text, colour};
 }
 
-std::string milliseconds(double average, double most) {
-    char text[48];
-    std::snprintf(text, sizeof(text), "%.2f ms, most %.2f", average, most);
-    return text;
-}
-
-void addCost(std::vector<Row>& out, const cost::Cost& c) {
-    out.push_back({Row::Heading, "PERFORMANCE, PER FRAME", "", kGrey});
-    if (!c.known) {
-        for (const char* label : {"Mod", "Mod's share", "Debug view", "Whole frame"})
-            out.push_back({Row::Pair, label, "measuring", kGrey});
-        return;
-    }
-    const uint32_t colour = c.mod >= 5 ? kRed : c.mod >= 1 ? kAmber : kGreen;  // ViceHook warns about a plugin from 5 ms on
-    char share[32], frame[48];
-    std::snprintf(share, sizeof(share), "%.1f%% of the frame", c.frame > 0 ? 100 * c.mod / c.frame : 0.0);
-    std::snprintf(frame, sizeof(frame), "%.1f ms, %.0f fps", c.frame, c.frame > 0 ? 1000 / c.frame : 0.0);
-    out.push_back({Row::Pair, "Mod", milliseconds(c.mod, c.modMost), colour});
-    out.push_back({Row::Pair, "Mod's share", share, colour});
-    out.push_back({Row::Pair, "Debug view", milliseconds(c.debug, c.debugMost), kWhite});
-    out.push_back({Row::Pair, "Whole frame", frame, kWhite});
-}
-
 Row found(const char* label, float distance) {
     return distance < 0 ? Row{Row::Pair, label, "none", kGrey} : Row{Row::Pair, label, metres(distance), kWhite};
 }
@@ -73,7 +50,8 @@ const char* verdict(const scene::Findings& f) {
 std::vector<Row> rows(const State& s) {
     const scene::Findings& f = s.findings;
     std::vector<Row> out;
-    out.push_back({Row::Verdict, verdict(f), "", verdictColour(f)});
+    const std::string top = verdict(f);
+    out.push_back({Row::Verdict, top == "CROSSING CLOSED" && s.crossing.atBridge ? "BRIDGE CLOSED" : top, "", verdictColour(f)});
     if (s.ignoringGreen) out.push_back({Row::Note, "Green lights count as red", "", kAmber});
 
     // The car ahead and the drivers at a red are only looked for once the player has stopped.
@@ -106,11 +84,15 @@ std::vector<Row> rows(const State& s) {
                    sign.hasJunction ? kWhite : kGrey});
 
     const Crossing& c = s.crossing;
-    out.push_back({Row::Heading, "RAILROAD CROSSING", "", kGrey});
+    out.push_back({Row::Heading, "CROSSING OR DRAWBRIDGE", "", kGrey});
     out.push_back({Row::Pair, "Closed", c.closedBy ? c.closedBy : "no", c.closedBy ? kRed : kGrey});
     out.push_back(found("Gate", c.gate));
     if (c.gateDown) out.back() = {Row::Pair, "Gate", "DOWN, " + metres(c.inTheWay), kRed};
     out.push_back(found("Road mark", c.roadMark));
+    if (c.roadClosed) out.back() = {Row::Pair, "Road mark", metres(c.roadMark) + ", road closed", kRed};
+    if (!c.canSearch) out.back().value = "can't search";
+    out.push_back(found("Bridge mark", c.bridgeMark));
+    if (c.bridgeClosed) out.back() = {Row::Pair, "Bridge mark", metres(c.bridgeMark) + ", road closed", kRed};
     if (!c.canSearch) out.back().value = "can't search";
     out.push_back(found("In the way", c.gateDown ? -1 : c.inTheWay));
     if (c.gateDown) {
@@ -122,7 +104,57 @@ std::vector<Row> rows(const State& s) {
     }
     out.push_back(found("Train", c.train));
     out.push_back({Row::Pair, "Game says", c.heldByGame ? "held at a light" : "not held", c.heldByGame ? kWhite : kGrey});
-    addCost(out, s.cost);
+    return out;
+}
+
+std::vector<Row> rows(const Performance& p) {
+    const cost::Cost& c = p.cost;
+    const auto number = [](double ms) {
+        char text[24];
+        std::snprintf(text, sizeof(text), "%.3f", ms);
+        return std::string(text);
+    };
+    const auto colourOf = [](double ms) { return ms >= 5 ? kRed : ms >= 1 ? kAmber : kGreen; };  // ViceHook warns from 5 ms on
+    const auto columns = [&](const char* label, const cost::Time& t, uint32_t colour) {
+        return c.known ? Row{Row::Columns, label, number(t.average), colour, number(t.most)} : Row{Row::Columns, label, "-", kGrey, "-"};
+    };
+    const auto part = [&](const char* label, cost::Part which) {
+        const cost::Time& t = c.parts[static_cast<int>(which)];
+        return columns(label, t, t.most >= 1 ? kAmber : kWhite);
+    };
+    char text[64];
+    std::vector<Row> out;
+    out.push_back({Row::Verdict, "PERFORMANCE", "", kGrey});
+    out.push_back({Row::Pair, "This mod", p.mod, kWhite});
+    out.push_back({Row::Pair, "ViceHook", p.hook, kWhite});
+    out.push_back({Row::Pair, "Game", p.game, kWhite});
+    out.push_back({Row::Pair, "Plugins", std::to_string(p.plugins), kWhite});
+    std::snprintf(text, sizeof(text), "%.1f ms, %.0f fps", c.frame, c.frame > 0 ? 1000 / c.frame : 0.0);
+    out.push_back({Row::Pair, "Whole frame", c.known ? text : "measuring", c.known ? kWhite : kGrey});
+
+    out.push_back({Row::Columns, "MS PER FRAME", "average", kGrey, "most in 10 s"});
+    out.push_back(columns("Mod", c.mod, colourOf(c.mod.average)));
+    out.push_back(part("  Player's car", cost::Part::Player));
+    out.push_back(part("  Light", cost::Part::Light));
+    out.push_back(part("  Road marks", cost::Part::RoadMarks));
+    out.push_back(part("  Gate ahead", cost::Part::GateRays));
+    out.push_back(part("  Trains", cost::Part::Trains));
+    out.push_back(part("  Game's car list", cost::Part::GameList));
+    out.push_back(part("  ViceHook's list", cost::Part::HookList));
+    out.push_back(part("  Looking at cars", cost::Part::Cars));
+    out.push_back(part("  Other drivers", cost::Part::Drivers));
+    out.push_back(part("  The rest", cost::Part::Other));
+    out.push_back(part("Debug view", cost::Part::Debug));
+    const bool counted = p.hookAverage >= 0;
+    out.push_back({Row::Columns, "Both, by ViceHook", counted ? number(p.hookAverage) : "-", counted ? kWhite : kGrey, counted ? number(p.hookMost) : "-"});
+
+    out.push_back({Row::Heading, "BEHIND THE NUMBERS", "", kGrey});
+    std::snprintf(text, sizeof(text), "%d game, %d ViceHook%s", p.gameCars, p.hookCars, p.wholeList ? " (all)" : "");
+    out.push_back({Row::Pair, "Cars listed", text, kWhite});
+    std::snprintf(text, sizeof(text), "%.2f ms for %.0f MB", p.scanMs, p.scanMb);
+    out.push_back({Row::Pair, "1.1.0's check", p.scanMs < 0 ? "not tried yet" : text, p.scanMs < 0 ? kGrey : colourOf(p.scanMs)});
+    std::snprintf(text, sizeof(text), "%.4f ms of the mod", c.timing);
+    out.push_back({Row::Pair, "Measuring", c.known ? text : "-", c.known ? kWhite : kGrey});
     return out;
 }
 
